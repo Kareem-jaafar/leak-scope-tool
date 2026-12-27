@@ -47,6 +47,11 @@ from search_layer import (
 )
 
 try:
+    import requests
+except ImportError:  # streamed reads and the API sources need it
+    requests = None
+
+try:
     from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
     from playwright.sync_api import sync_playwright
 
@@ -56,7 +61,7 @@ except ImportError:  # the tool still explains itself instead of crashing
     sync_playwright = None
     PLAYWRIGHT_AVAILABLE = False
 
-VERSION = "2.2"
+VERSION = "2.3"
 TOOL_NAME = "LeakScope"
 LOG_FILE = "leakscope.log"
 
@@ -229,7 +234,24 @@ CODE_IDENTIFIERS = {
     "config", "options", "env", "process", "result", "row", "item", "obj", "str",
     "string", "user", "username", "userinput", "this", "self", "null", "undefined",
     "true", "false", "none", "default", "placeholder", "password", "passwd",
+    "form", "document", "window", "elements", "fields", "dataset", "target",
 }
+
+# this.form.password.value and friends: a dotted chain of property names.
+CODE_CHAIN = re.compile(
+    r"[A-Za-z_$][\w$]*(?:\[[^\]]*\])?(?:\.[A-Za-z_$][\w$]*(?:\[[^\]]*\])?)+"
+)
+
+
+def is_code_chain(value: str) -> bool:
+    """True when the value is member access, not a secret.
+
+    Handles indexers too: document.forms[0].value is a chain, not a password.
+    """
+    if not CODE_CHAIN.fullmatch(value):
+        return False
+    parts = re.split(r"\.", re.sub(r"\[[^\]]*\]", "", value))
+    return any(part.lower() in CODE_IDENTIFIERS for part in parts)
 
 BLACKLIST_EXTENSIONS = (
     ".css", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".woff", ".woff2", ".ico",
@@ -320,6 +342,8 @@ def structural_ok(name: str, value: str, full: str = "") -> tuple[bool, str]:
         # unquoted bare identifier that is a known property name is dropped;
         # DB_PASSWORD=hunter2Secret stays a finding.
         unquoted = '"' not in full and "'" not in full
+        if unquoted and is_code_chain(value):
+            return False, "looks like member access, not a password"
         if (unquoted and re.fullmatch(r"[A-Za-z_$][\w$.]*", value)
                 and value.lower() in CODE_IDENTIFIERS):
             return False, "looks like a code reference, not a password"
@@ -484,15 +508,14 @@ DOWNLOAD_EXTENSIONS = (
 )
 
 
-def fetch_text(url: str, max_bytes: int = 2_000_000, timeout: int = 25) -> str:
+def fetch_text(url: str, max_bytes: int = 2_000_000, timeout: int = 25,
+               stay_on: str = "") -> str:
     """Download a file the browser cannot render, with a hard byte cap.
 
     page.goto throws when a URL starts a download, which is why .sql and .key
     files used to be skipped entirely. This is the path that reads them.
     """
-    try:
-        import requests
-    except ImportError:
+    if requests is None:
         logging.info("requests is not installed, cannot read %s", url)
         return ""
     try:
@@ -506,9 +529,20 @@ def fetch_text(url: str, max_bytes: int = 2_000_000, timeout: int = 25) -> str:
     if response.status_code >= 400:
         logging.info("Download %s returned %s", url, response.status_code)
         return ""
+    # A redirect is not permission to leave the target.
+    if stay_on:
+        final_host = (urllib.parse.urlsplit(response.url).hostname or "").lower()
+        if not (final_host == stay_on or final_host.endswith("." + stay_on)):
+            logging.warning("Refusing %s: it redirected off the target to %s",
+                            url, final_host or "an unknown host")
+            response.close()
+            return ""
+    # Servers serve .env, .key and .sql as application/octet-stream all the
+    # time, so the content type is not a reason to skip. The bytes are.
     ctype = (response.headers.get("content-type") or "").lower()
-    if any(x in ctype for x in ("image", "video", "audio", "font", "zip", "pdf",
-                                "octet-stream", "application/x-7z", "gzip")):
+    if any(x in ctype for x in ("image/", "video/", "audio/", "font/",
+                                "application/zip", "application/pdf",
+                                "application/x-7z", "application/gzip")):
         logging.info("Skipping %s: content-type %s", url, ctype)
         return ""
     chunks: list[bytes] = []
@@ -522,7 +556,14 @@ def fetch_text(url: str, max_bytes: int = 2_000_000, timeout: int = 25) -> str:
             chunks.append(chunk)
     finally:
         response.close()
-    return b"".join(chunks).decode("utf-8", "replace")
+    raw = b"".join(chunks)
+    if not raw:
+        return ""
+    # A NUL byte in the first 4 KB means a binary file, whatever it is called.
+    if b"\x00" in raw[:4096]:
+        logging.info("Skipping %s: the body is binary", url)
+        return ""
+    return raw.decode("utf-8", "replace")
 
 
 def looks_like_download(url: str) -> bool:
@@ -558,7 +599,7 @@ def script_urls(page, url: str, limit: int) -> list[str]:
 def analyze_source(context, url: str, timeout_ms: int = 25000,
                    max_bytes: int = 2_000_000, redact: bool = False,
                    seen_secrets: set | None = None,
-                   js_limit: int = 0) -> list[dict]:
+                   js_limit: int = 0, stay_on: str = "") -> list[dict]:
     """Read one page and run the rules over it, then over the JS it loads."""
     findings: list[dict] = []
     if blacklisted_url(url):
@@ -566,7 +607,8 @@ def analyze_source(context, url: str, timeout_ms: int = 25000,
 
     # A file the browser would download rather than render: read it directly.
     if looks_like_download(url):
-        body = fetch_text(url, max_bytes=max_bytes, timeout=max(5, timeout_ms // 1000))
+        body = fetch_text(url, max_bytes=max_bytes, timeout=max(5, timeout_ms // 1000),
+                          stay_on=stay_on)
         if not body:
             return findings
         findings = scan_text(body, url, redact=redact, seen_secrets=seen_secrets)
@@ -584,7 +626,8 @@ def analyze_source(context, url: str, timeout_ms: int = 25000,
         except Exception as exc:                              # noqa: BLE001
             # A download link throws here. Fall back to a direct read.
             logging.info("Browser could not open %s (%s), reading it directly", url, exc)
-            body = fetch_text(url, max_bytes=max_bytes, timeout=max(5, timeout_ms // 1000))
+            body = fetch_text(url, max_bytes=max_bytes, timeout=max(5, timeout_ms // 1000),
+                              stay_on=stay_on)
             if body:
                 return scan_text(body, url, redact=redact, seen_secrets=seen_secrets)
             return findings
@@ -608,7 +651,7 @@ def analyze_source(context, url: str, timeout_ms: int = 25000,
         # The page's own JavaScript: config and tokens are often shipped there.
         for script in script_urls(page, url, js_limit):
             body = fetch_text(script, max_bytes=max_bytes,
-                              timeout=max(5, timeout_ms // 1000))
+                              timeout=max(5, timeout_ms // 1000), stay_on=stay_on)
             if not body:
                 continue
             for finding in scan_text(body, script, redact=redact,
@@ -657,7 +700,7 @@ def run_search_phase(layer: SearchLayer, target: str, state: dict, args,
             return analyze_source(state["pool"].context(), url,
                                   timeout_ms=args.timeout * 1000, redact=args.redact,
                                   seen_secrets=state["seen_secrets"],
-                                  js_limit=args.js_limit)
+                                  js_limit=args.js_limit, stay_on=target)
 
     for dork in state["dorks"]:
         if dork in state["dorks_done"]:
@@ -749,6 +792,7 @@ def run_wayback_phase(target: str, state: dict, args) -> None:
             logging.info("Wayback copy of %s carried nothing", url)
         # Politely: the archive is a charity, not a search engine.
         time.sleep(2)
+    save_state(state, args)
 
 
 def run_github_engine(target: str, state: dict, args) -> None:
@@ -887,7 +931,8 @@ def build_report(target: str, state: dict, args) -> dict:
             "duration_seconds": round((finished - started).total_seconds(), 1),
             "dorks": len(state["dorks"]),
             "categories": state["categories"],
-            "subdomains": len(state["subdomains"]),
+            "subdomains": state["subdomains"],
+            "subdomains_scanned": state["subdomains_scanned"],
             "wayback_urls": state["wayback_urls"],
             "wayback_interesting": state["wayback_interesting"],
             "wayback_fetched": state["wayback_fetched"],
@@ -1024,6 +1069,10 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         "--no-crt", action="store_true",
         help="skip the crt.sh subdomain lookup",
     )
+    parser.add_argument(
+        "--subdomains", type=int, default=5,
+        help="subdomains found by crt.sh to scan in the archive, 0 to skip them (default 5)",
+    )
     parser.add_argument("--headful", action="store_true", help="show the browser window")
     parser.add_argument("--redact", action="store_true", help="mask secret values in the report and terminal")
     parser.add_argument("--verbose", action="store_true", help="debug logging")
@@ -1077,6 +1126,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         parser.error("--wayback-limit must be at least 1")
     if args.wayback_files < 1:
         parser.error("--wayback-files must be at least 1")
+    if args.subdomains < 0:
+        parser.error("--subdomains cannot be negative")
     args.js_limit = args.js
     return args
 
@@ -1093,6 +1144,9 @@ def save_state(state: dict, args) -> None:
         "found": state["found"],
         "seen": sorted(state["seen_secrets"]),
         "pages_analyzed": state["pages_analyzed"],
+        "dorks_served": state["dorks_served"],
+        "dorks_empty": state["dorks_empty"],
+        "dorks_failed": state["dorks_failed"],
     }
     temporary = path + ".tmp"
     try:
@@ -1224,10 +1278,15 @@ def main(argv: list[str] | None = None) -> int:
         "target": target,
         "dorks_done": [],
         "subdomains": [],
+        "subdomains_scanned": [],
         "wayback_urls": 0,
         "wayback_interesting": 0,
         "wayback_fetched": 0,
     }
+
+    if args.resume and not args.state:
+        # Resuming means this run keeps saving where it resumed from.
+        args.state = args.resume
 
     if args.resume:
         try:
@@ -1235,11 +1294,19 @@ def main(argv: list[str] | None = None) -> int:
         except Exception as exc:                              # noqa: BLE001
             logging.error("Could not read the state file %s: %s", args.resume, exc)
             return 2
+        saved_target = previous.get("target", "")
+        if saved_target and saved_target != target:
+            logging.error("The state file %s belongs to %s, not %s",
+                          args.resume, saved_target, target)
+            return 2
         state["found"] = previous.get("found", [])
         state["processed"] = set(previous.get("processed", []))
         state["seen_secrets"] = set(previous.get("seen", []))
         state["dorks_done"] = previous.get("dorks_done", [])
         state["pages_analyzed"] = previous.get("pages_analyzed", 0)
+        state["dorks_served"] = previous.get("dorks_served", 0)
+        state["dorks_empty"] = previous.get("dorks_empty", 0)
+        state["dorks_failed"] = previous.get("dorks_failed", 0)
         print(f"{C['INFO']}Resuming: {len(state['found'])} findings and "
               f"{len(state['dorks_done'])} dorks already done{C['RESET']}")
 
@@ -1274,22 +1341,33 @@ def main(argv: list[str] | None = None) -> int:
             if not args.no_crt:
                 state["subdomains"] = crtsh_subdomains(target, timeout=args.timeout)
                 if state["subdomains"]:
-                    print(f"{C['INFO']}crt.sh: {len(state['subdomains'])} subdomains, "
-                          f"e.g. {', '.join(state['subdomains'][:5])}{C['RESET']}")
+                    print(f"{C['INFO']}crt.sh: {len(state['subdomains'])} subdomains: "
+                          f"{', '.join(state['subdomains'][:8])}"
+                          f"{' ...' if len(state['subdomains']) > 8 else ''}{C['RESET']}")
 
             run_search_phase(layer, target, state, args)
             if not args.no_wayback:
                 run_wayback_phase(target, state, args)
+                # The subdomains crt.sh found get their own archive pass, so
+                # the names are actually covered instead of only counted.
+                for host in state["subdomains"][: args.subdomains]:
+                    print(f"{C['INFO']}Wayback: {host}{C['RESET']}")
+                    run_wayback_phase(host, state, args)
+                    state["subdomains_scanned"].append(host)
             if github_on:
                 run_github_engine(target, state, args)
+                save_state(state, args)
             state["providers"] = layer.report()
             state["queries_sent"] = layer.queries
             state["browser_rotations"] = layer.rotations
             state["browser"] = pool.summary()
             pool.close()
     except KeyboardInterrupt:
-        logging.warning("Scan interrupted by user")
-        return 130
+        # Losing every finding to Ctrl+C is not acceptable: save the state and
+        # fall through to write the report for what was found so far.
+        logging.warning("Scan interrupted by user, writing what was found so far")
+        state["interrupted"] = True
+        save_state(state, args)
     except Exception as exc:                                  # noqa: BLE001
         logging.error("Scan failed: %s", exc)
         return 3

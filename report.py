@@ -200,6 +200,11 @@ def markdown_report(report: dict) -> str:
         f"- Started: {scan.get('started_at', '')}",
         f"- Finished: {scan.get('finished_at', '')} ({scan.get('duration_seconds', 0)}s)",
         f"- Categories: {', '.join(scan.get('categories', [])) or 'all'}",
+        (f"- Subdomains from crt.sh ({len(scan.get('subdomains') or [])}): "
+         + ", ".join((scan.get("subdomains") or [])[:20])
+         + (" ..." if len(scan.get("subdomains") or []) > 20 else "")
+         if scan.get("subdomains") else "- Subdomains from crt.sh: none found"),
+        f"- Subdomains scanned in the archive: {len(scan.get('subdomains_scanned') or [])}",
         # Read as one sum: answered + failed = total, and the empty ones are
         # called out inside answered, not added on top of it.
         f"- Dorks: {scan.get('dorks', 0)} total = {scan.get('dorks_served', 0)} "

@@ -6,7 +6,7 @@ You give it a domain. It runs a library of search dorks against that domain thro
 
 It only reads public search results. It does not exploit anything, brute force, log in, crawl a site, or bypass authentication.
 
-**Version 2.2**
+**Version 2.3**
 
 ---
 
@@ -43,7 +43,7 @@ python3 recon-leaks.py example.com
 ## How a scan runs
 
 1. **Pick the dorks.** The library has 108 dorks in 9 categories, plus 56 GitHub code-search patterns. `--list-dorks` prints them. `--category env-config` runs one category; the default runs all of them.
-2. **Collect subdomains.** crt.sh lists every host name a certificate was issued for, which is a free map of the target's forgotten corners.
+2. **Collect subdomains.** crt.sh lists every host name a certificate was issued for, which is a free map of the target's forgotten corners. The names are printed and listed in the report, and up to `--subdomains` of them get their own archive pass, so the discovery is covered and not only counted.
 3. **Check the providers.** Every provider answers one canary query (`site:example.com`) before the scan trusts it with a dork. A provider that is challenged, returns nothing, or returns results off that site is disabled for the run, with the reason recorded.
 3. **Run each dork.** The providers are tried in order. A captcha, a consent wall, a 403 or a 429 moves to the next provider. A provider that answers with results but none on the target domain is treated as broken, not empty, because that is what silently ignoring `site:` looks like.
 4. **Read the pages.** In-scope result links are opened once each (deduplicated across dorks and providers), up to `--max-pages` per dork, skipping images, video, PDFs, archives and fonts, and pages over 2 MB.
@@ -53,6 +53,8 @@ python3 recon-leaks.py example.com
 8. **Write the reports.** A JSON record for machines, a Markdown report for people.
 
 Each provider is paced: 1s between API calls, 2s between plain-HTTP queries, 4s between browser queries. Each dork is separated by a random pause (`--min-delay` / `--max-delay`).
+
+A scan can be interrupted and resumed. `--state file.json` writes progress after every dork and after the archive and GitHub stages; `--resume file.json` continues where it stopped, keeps saving into the same file, and refuses a state file that belongs to a different target. Ctrl+C writes the state and the report before exiting, so the findings are never lost.
 
 ---
 
@@ -87,7 +89,7 @@ Ten providers behind one interface. `--providers` sets the order; the default is
 
 | Provider | Kind | Needs | Notes |
 |---|---|---|---|
-| `google-cse` | API | `GOOGLE_CSE_KEY` + `GOOGLE_CSE_CX` | Google Programmable Search. The sanctioned way to get Google results in a program; no captcha, published quota. |
+| `google-cse` | API | `GOOGLE_CSE_KEY` + `GOOGLE_CSE_CX` | Google Programmable Search. Works, but Google discontinues this API on 2027-01-01 - see below. |
 | `brave-api` | API | `BRAVE_API_KEY` | Brave's official API, independent index. |
 | `startpage` | browser | nothing | Google-quality results through Startpage. |
 | `brave` | browser | nothing | Brave's own site. |
@@ -107,6 +109,8 @@ export BRAVE_API_KEY=...       # api.search.brave.com
 ```
 
 With a key set, that provider runs first: it has no challenge and a published quota, which is the only configuration that survives a long dork library.
+
+**The Google Custom Search JSON API is being retired.** Google's own documentation (developers.google.com/custom-search/v1/overview, last updated 2026-12-16) says the API "is closed to new customers" and that "existing Custom Search JSON API customers have until January 1, 2027 to transition to an alternative solution". The provider still works today and prints a warning when it is used. For a key that keeps working after that date, use `BRAVE_API_KEY`, which has no announced sunset.
 
 `--no-api` keeps the keys in the environment but skips them for one run.
 
@@ -147,10 +151,11 @@ A site that challenges chromium often does not challenge firefox. The rotation i
 | `--max-queries` | `0` | Stop sending queries after this many. `0` means no limit. |
 | `--js` | `3` | JavaScript files read per page. `0` skips them. |
 | `--state` | | Write progress here after every dork, so an interrupted scan can be resumed. |
-| `--resume` | | Continue from a state file written by `--state`. |
+| `--resume` | | Continue from a state file written by `--state`, and keep saving into it. |
 | `--no-wayback` | off | Skip the Wayback Machine source. |
 | `--wayback-limit` | `200` | Archived URLs to list from the Wayback Machine. |
 | `--no-crt` | off | Skip the crt.sh subdomain lookup. |
+| `--subdomains` | `5` | Subdomains found by crt.sh to scan in the archive. `0` skips them. |
 | `--timeout` | `25` | Per page and per query timeout in seconds. |
 | `--max-pages` | `25` | Pages analysed per dork. |
 | `--min-delay` / `--max-delay` | `5` / `10` | Pause in seconds between dorks. |
@@ -296,6 +301,10 @@ Each run also writes `leakscope.log` next to the report.
 **The scan is slow** — read the budget block. 108 dorks at 4s per browser query is minutes of waiting by design; run one category, or set an API key.
 
 **Report name looks odd** — the filename is built from a sanitised target plus a UTC timestamp. Use `-o` to name it yourself.
+
+## Redirects
+
+Every streamed read (an archived file, a `.sql` or `.key`, a JavaScript file) checks the final URL after redirects. If a redirect leaves the target domain, the body is discarded and the reason is logged, so a link cannot walk the scanner onto somebody else's host.
 
 ## Passive, but not fully passive
 

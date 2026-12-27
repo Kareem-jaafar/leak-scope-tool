@@ -379,6 +379,7 @@ class GoogleCseProvider(HttpProvider):
         super().__init__(timeout=timeout)
         self.key = (key or "").strip()
         self.cx = (cx or "").strip()
+        self.warned = False
 
     def availability(self) -> str:
         if not self.key or not self.cx:
@@ -386,6 +387,13 @@ class GoogleCseProvider(HttpProvider):
         return ""
 
     def search(self, query: str, limit: int) -> list[SearchResult]:
+        if not self.warned:
+            self.warned = True
+            logging.warning(
+                "google-cse: Google is discontinuing the Custom Search JSON API on "
+                "2027-01-01 (developers.google.com/custom-search/v1/overview). "
+                "It works until then; BRAVE_API_KEY is the replacement with no sunset."
+            )
         payload = self._get_json("https://www.googleapis.com/customsearch/v1", {
             "key": self.key, "cx": self.cx, "q": query, "num": min(limit, 10),
         })

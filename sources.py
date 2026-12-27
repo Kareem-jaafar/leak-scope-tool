@@ -51,15 +51,21 @@ def wayback_entries(domain: str, limit: int = 200, timeout: int = 30) -> list[di
     if requests is None:
         logging.info("requests is not installed, skipping the Wayback source")
         return []
-    params = {
-        "url": domain,
-        "matchType": "domain",
-        "output": "json",
-        "fl": "original,timestamp,statuscode",
-        "filter": "statuscode:200",
-        "collapse": "urlkey",
-        "limit": str(max(1, limit)),
-    }
+    # Two filters, both applied by the archive: a 200 response and a path
+    # that could carry a secret. Asking for everything and filtering here
+    # meant 200 images and no .env file.
+    params = [
+        ("url", domain),
+        ("matchType", "domain"),
+        ("output", "json"),
+        ("fl", "original,timestamp,statuscode"),
+        ("filter", "statuscode:200"),
+        ("filter", r"original:(?i).*\.(env|sql|bak|backup|old|log|yml|yaml|ini|"
+                   r"conf|config|properties|key|pem|p12|pfx|ppk|txt|json|xml|csv)"
+                   r"(\?.*)?$"),
+        ("collapse", "urlkey"),
+        ("limit", str(max(1, limit))),
+    ]
     response = None
     for attempt in range(3):
         try:
@@ -160,7 +166,11 @@ def crtsh_subdomains(domain: str, timeout: int = 30) -> list[str]:
     for row in rows:
         for name in str(row.get("name_value", "")).splitlines():
             name = name.strip().lower().lstrip("*.")
-            if name.endswith(domain) and name != domain and name not in hosts:
+            # ".example.com" and not "example.com": evil-example.com is a
+            # different domain that happens to end with the same letters.
+            if (name == domain or not name.endswith("." + domain)):
+                continue
+            if name not in hosts:
                 hosts.append(name)
     logging.info("crt.sh: %d subdomains for %s", len(hosts), domain)
     return hosts
