@@ -53,6 +53,30 @@ GUIDANCE = {
         "Restrict the key to the domains that need it in the Google Cloud "
         "console, and review the Firestore and Storage rules for open access.",
     ),
+    "Stripe Secret Key": (
+        "A live Stripe secret key can create charges, issue refunds and read "
+        "every customer record on the account.",
+        "Roll the key in the Stripe dashboard, update the server that uses it, "
+        "and check the account's recent activity for charges you did not make.",
+    ),
+    "Slack Token": (
+        "A Slack token reads and posts as the app or bot it belongs to, which "
+        "usually means every channel it was invited to.",
+        "Revoke the token in the Slack app settings, reinstall the app with a "
+        "new token, and review the workspace for messages you did not send.",
+    ),
+    "GitHub Token": (
+        "A GitHub token carries whatever scopes it was issued with, from "
+        "reading private repositories to pushing to them.",
+        "Revoke it under Settings > Developer settings > Tokens, audit the "
+        "account's recent activity, and reissue with the narrowest scope.",
+    ),
+    "AWS Secret Key": (
+        "The secret half of an AWS key pair, together with its access key id, "
+        "is a working login to the account.",
+        "Deactivate the key pair in IAM, issue a new one, and read CloudTrail "
+        "for calls you did not make.",
+    ),
     "GitHub Code Leak": (
         "The target domain appears in public code next to a secret marker. The "
         "repository may be a client integration or a leak of the target's own "
@@ -176,8 +200,11 @@ def markdown_report(report: dict) -> str:
         f"- Started: {scan.get('started_at', '')}",
         f"- Finished: {scan.get('finished_at', '')} ({scan.get('duration_seconds', 0)}s)",
         f"- Categories: {', '.join(scan.get('categories', [])) or 'all'}",
-        f"- Dorks: {scan.get('dorks', 0)} total, {scan.get('dorks_served', 0)} answered, "
-        f"{scan.get('dorks_empty', 0)} answered empty, {scan.get('dorks_failed', 0)} failed",
+        # Read as one sum: answered + failed = total, and the empty ones are
+        # called out inside answered, not added on top of it.
+        f"- Dorks: {scan.get('dorks', 0)} total = {scan.get('dorks_served', 0)} "
+        f"answered ({scan.get('dorks_empty', 0)} of them with no results) "
+        f"+ {scan.get('dorks_failed', 0)} failed",
         f"- Queries sent: {search.get('queries_sent', 0)}",
         f"- Browser: {search.get('browser', '')}",
         "",

@@ -18,6 +18,7 @@ Exit codes:
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import hashlib
 import html
 import json
@@ -32,6 +33,7 @@ import urllib.parse
 from datetime import datetime, timezone
 
 from dorks import CATEGORIES, GITHUB_PATTERNS, dorks_for, selected_categories
+from sources import crtsh_subdomains, interesting, wayback_entries, wayback_fetch
 from report import markdown_report
 from search_layer import (
     BROWSER_ORDER,
@@ -54,7 +56,7 @@ except ImportError:  # the tool still explains itself instead of crashing
     sync_playwright = None
     PLAYWRIGHT_AVAILABLE = False
 
-VERSION = "2.1"
+VERSION = "2.2"
 TOOL_NAME = "LeakScope"
 LOG_FILE = "leakscope.log"
 
@@ -119,10 +121,11 @@ RULES = [
     {
         "name": "Generic Password",
         "risk": "MEDIUM",
-        # The quote is optional and excluded from the value, so both
-        # password=value and password="value" are caught.
+        # Case-insensitive and without a leading \b, so DB_PASSWORD,
+        # dbPassword, "password": "..." and PASSWORD= are all caught. The
+        # quote is optional and excluded from the value.
         "regex": (
-            r"\b(?:password|passwd|pwd)\b\s*[:=]\s*[\"']?"
+            r"(?i)(?:password|passwd|pwd)[\"']?\s*[:=]\s*[\"']?"
             r"(?P<secret>[^\s\"'<>,;)]{6,})"
         ),
         "gate": "shape",
@@ -135,6 +138,46 @@ RULES = [
         "gate": "entropy",
         "min_entropy": 3.5,
         "min_len": 39,
+    },
+    {
+        # Stripe live secret key: sk_live_ then at least 24 alphanumerics.
+        "name": "Stripe Secret Key",
+        "risk": "CRITICAL",
+        "regex": r"\bsk_live_[0-9a-zA-Z]{24,}\b",
+        "gate": "entropy",
+        "min_entropy": 3.5,
+        "min_len": 32,
+    },
+    {
+        # Slack token: xoxb/xoxp/xoxa/xoxr/xoxs followed by the token body.
+        "name": "Slack Token",
+        "risk": "HIGH",
+        "regex": r"\bxox[baprs]-[0-9A-Za-z-]{10,}\b",
+        "gate": "entropy",
+        "min_entropy": 3.0,
+        "min_len": 15,
+    },
+    {
+        # GitHub token: gh + p/o/u/s/r + _ + 36 alphanumerics.
+        "name": "GitHub Token",
+        "risk": "HIGH",
+        "regex": r"\bgh[pousr]_[A-Za-z0-9]{36}\b",
+        "gate": "entropy",
+        "min_entropy": 3.5,
+        "min_len": 40,
+    },
+    {
+        # The secret half of an AWS key pair: 40 characters of base64 material,
+        # named by the key it is assigned to.
+        "name": "AWS Secret Key",
+        "risk": "CRITICAL",
+        "regex": (
+            r"(?i)aws_?secret_?access_?key[\"']?\s*[:=]\s*[\"']?"
+            r"(?P<secret>[A-Za-z0-9/+=]{40})"
+        ),
+        "gate": "entropy",
+        "min_entropy": 3.5,
+        "min_len": 40,
     },
 ]
 
@@ -178,6 +221,15 @@ DOC_PHRASES = (
 )
 DOC_PATH_HINTS = ("/docs/", "/doc/", "/blog/", "/help/", "/tutorial", "/guide",
                   "/wiki/", "/support/", "/faq/")
+
+# Property names that show up on the right of a "=" in code, never as a
+# password. Only used for unquoted values.
+CODE_IDENTIFIERS = {
+    "value", "values", "val", "length", "text", "name", "input", "data", "params",
+    "config", "options", "env", "process", "result", "row", "item", "obj", "str",
+    "string", "user", "username", "userinput", "this", "self", "null", "undefined",
+    "true", "false", "none", "default", "placeholder", "password", "passwd",
+}
 
 BLACKLIST_EXTENSIONS = (
     ".css", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".woff", ".woff2", ".ico",
@@ -264,13 +316,42 @@ def structural_ok(name: str, value: str, full: str = "") -> tuple[bool, str]:
             return False, "value is a URL or a variable"
         if value.isdigit():
             return False, "value is only digits"
+        # this.form.password = userInput is code, not a credential. Only an
+        # unquoted bare identifier that is a known property name is dropped;
+        # DB_PASSWORD=hunter2Secret stays a finding.
+        unquoted = '"' not in full and "'" not in full
+        if (unquoted and re.fullmatch(r"[A-Za-z_$][\w$.]*", value)
+                and value.lower() in CODE_IDENTIFIERS):
+            return False, "looks like a code reference, not a password"
+    elif name == "Stripe Secret Key":
+        if not re.fullmatch(r"sk_live_[0-9a-zA-Z]{24,}", value):
+            return False, "not a Stripe live key shape"
+    elif name == "Slack Token":
+        if not re.fullmatch(r"xox[baprs]-[0-9A-Za-z-]{10,}", value):
+            return False, "not a Slack token shape"
+    elif name == "GitHub Token":
+        if not re.fullmatch(r"gh[pousr]_[A-Za-z0-9]{36}", value):
+            return False, "not a GitHub token shape"
+    elif name == "AWS Secret Key":
+        if not re.fullmatch(r"[A-Za-z0-9/+=]{40}", value):
+            return False, "not 40 characters of AWS secret material"
     return True, ""
 
 
-def documentation_context(text: str, start: int, end: int, window: int = 200) -> bool:
-    """True when the text right around the match is explaining, not leaking."""
-    around = text[max(0, start - window):end + window].lower()
-    return any(phrase in around for phrase in DOC_PHRASES)
+def is_code_reference(text: str, end: int) -> bool:
+    """True when the match is a member access such as password.value."""
+    return text[end:end + 1] == "."
+
+
+def documentation_context(text: str, start: int, end: int, window: int = 160) -> bool:
+    """True when the sentence carrying the match is explaining it.
+
+    Only the text just before the match counts, and only when it is close: a
+    documentation page that also carries a real leak must still report it, so
+    this lowers confidence and never drops the finding.
+    """
+    before = text[max(0, start - window):start].lower()
+    return any(phrase in before for phrase in DOC_PHRASES)
 
 
 def documentation_page(text: str, url: str) -> bool:
@@ -343,6 +424,8 @@ def rule_matches(rule: dict, text: str):
         if rule["gate"] == "entropy":
             if not high_entropy_string(value, rule["min_entropy"]):
                 continue
+        if rule["name"] == "Generic Password" and is_code_reference(text, match.end()):
+            continue
         ok, reason = structural_ok(rule["name"], value.strip(), match.group(0))
         if not ok:
             logging.debug("Dropped %s (%s): %s", rule["name"], reason, mask(value.strip()))
@@ -367,9 +450,10 @@ def scan_text(text: str, url: str, redact: bool = False,
             if key in seen:
                 continue
             seen.add(key)
-            if documentation_context(text, start, end):
-                logging.debug("Dropped %s in a documentation sentence on %s", rule["name"], url)
-                continue
+            explained = documentation_context(text, start, end)
+            if explained:
+                logging.debug("%s on %s sits in an explaining sentence; lowering confidence",
+                              rule["name"], url)
             fingerprint = hashlib.sha256(value.encode("utf-8", "replace")).hexdigest()[:16]
             if seen_secrets is not None:
                 if fingerprint in seen_secrets:
@@ -385,19 +469,110 @@ def scan_text(text: str, url: str, redact: bool = False,
                     "source": "Page Source Analysis",
                     "value": mask(stored) if redact else stored,
                     "context": context_snippet(text, start, end),
-                    "confidence": confidence_for(rule["name"], value, url, page_is_docs),
+                    "confidence": confidence_for(rule["name"], value, url,
+                                                 page_is_docs or explained),
                     "fingerprint": fingerprint,
                 }
             )
     return findings
 
 
+DOWNLOAD_EXTENSIONS = (
+    ".sql", ".key", ".pem", ".env", ".bak", ".backup", ".log", ".txt", ".json",
+    ".yml", ".yaml", ".ini", ".config", ".conf", ".properties", ".xml", ".csv",
+    ".p12", ".pfx", ".ppk", ".jks", ".sqlite", ".db", ".old",
+)
+
+
+def fetch_text(url: str, max_bytes: int = 2_000_000, timeout: int = 25) -> str:
+    """Download a file the browser cannot render, with a hard byte cap.
+
+    page.goto throws when a URL starts a download, which is why .sql and .key
+    files used to be skipped entirely. This is the path that reads them.
+    """
+    try:
+        import requests
+    except ImportError:
+        logging.info("requests is not installed, cannot read %s", url)
+        return ""
+    try:
+        response = requests.get(
+            url, timeout=timeout, stream=True, allow_redirects=True,
+            headers={"User-Agent": "Mozilla/5.0 (compatible; LeakScope/2.2)"},
+        )
+    except Exception as exc:                                  # noqa: BLE001
+        logging.warning("Download failed %s | %s", url, exc)
+        return ""
+    if response.status_code >= 400:
+        logging.info("Download %s returned %s", url, response.status_code)
+        return ""
+    ctype = (response.headers.get("content-type") or "").lower()
+    if any(x in ctype for x in ("image", "video", "audio", "font", "zip", "pdf",
+                                "octet-stream", "application/x-7z", "gzip")):
+        logging.info("Skipping %s: content-type %s", url, ctype)
+        return ""
+    chunks: list[bytes] = []
+    total = 0
+    try:
+        for chunk in response.iter_content(65536):
+            total += len(chunk)
+            if total > max_bytes:
+                logging.info("Skipping %s: over the %d byte cap", url, max_bytes)
+                break
+            chunks.append(chunk)
+    finally:
+        response.close()
+    return b"".join(chunks).decode("utf-8", "replace")
+
+
+def looks_like_download(url: str) -> bool:
+    return urllib.parse.urlsplit(url).path.lower().endswith(DOWNLOAD_EXTENSIONS)
+
+
+def script_urls(page, url: str, limit: int) -> list[str]:
+    """The JavaScript files this page loads from the same host."""
+    if limit <= 0:
+        return []
+    host = urllib.parse.urlsplit(url).hostname or ""
+    found: list[str] = []
+    try:
+        sources = page.eval_on_selector_all(
+            "script[src]", "els => els.map(e => e.getAttribute('src') || '')"
+        )
+    except Exception:                                         # noqa: BLE001
+        return []
+    for source in sources:
+        absolute = urllib.parse.urljoin(url, source)
+        parts = urllib.parse.urlsplit(absolute)
+        if parts.scheme not in ("http", "https") or parts.hostname != host:
+            continue
+        if not parts.path.lower().endswith(".js"):
+            continue
+        if absolute not in found:
+            found.append(absolute)
+        if len(found) >= limit:
+            break
+    return found
+
+
 def analyze_source(context, url: str, timeout_ms: int = 25000,
                    max_bytes: int = 2_000_000, redact: bool = False,
-                   seen_secrets: set | None = None) -> list[dict]:
+                   seen_secrets: set | None = None,
+                   js_limit: int = 0) -> list[dict]:
+    """Read one page and run the rules over it, then over the JS it loads."""
     findings: list[dict] = []
     if blacklisted_url(url):
         return findings
+
+    # A file the browser would download rather than render: read it directly.
+    if looks_like_download(url):
+        body = fetch_text(url, max_bytes=max_bytes, timeout=max(5, timeout_ms // 1000))
+        if not body:
+            return findings
+        findings = scan_text(body, url, redact=redact, seen_secrets=seen_secrets)
+        logging.info("Read %s directly (%d bytes, %d findings)", url, len(body), len(findings))
+        return findings
+
     page = None
     try:
         page = context.new_page()
@@ -405,6 +580,13 @@ def analyze_source(context, url: str, timeout_ms: int = 25000,
             response = page.goto(url, timeout=timeout_ms, wait_until="domcontentloaded")
         except PlaywrightTimeoutError:
             logging.warning("Timeout while analyzing %s", url)
+            return findings
+        except Exception as exc:                              # noqa: BLE001
+            # A download link throws here. Fall back to a direct read.
+            logging.info("Browser could not open %s (%s), reading it directly", url, exc)
+            body = fetch_text(url, max_bytes=max_bytes, timeout=max(5, timeout_ms // 1000))
+            if body:
+                return scan_text(body, url, redact=redact, seen_secrets=seen_secrets)
             return findings
         if response is None:
             return findings
@@ -422,6 +604,17 @@ def analyze_source(context, url: str, timeout_ms: int = 25000,
 
         findings = scan_text(content, url, redact=redact,
                              seen_secrets=seen_secrets)
+
+        # The page's own JavaScript: config and tokens are often shipped there.
+        for script in script_urls(page, url, js_limit):
+            body = fetch_text(script, max_bytes=max_bytes,
+                              timeout=max(5, timeout_ms // 1000))
+            if not body:
+                continue
+            for finding in scan_text(body, script, redact=redact,
+                                     seen_secrets=seen_secrets):
+                finding["source"] = "JavaScript file"
+                findings.append(finding)
     except Exception as exc:                                  # noqa: BLE001
         logging.error("Analyze error %s | %s", url, exc)
     finally:
@@ -454,8 +647,8 @@ def run_search_phase(layer: SearchLayer, target: str, state: dict, args,
     """Run every dork through the search layer, then analyze what came back.
 
     The layer decides which provider answers each dork and records why the
-    others did not. This function only reads the result links, keeps the ones
-    on the target domain and hands the pages to the rule engine.
+    others did not. This function keeps the result links on the target and
+    hands the pages to the rule engine.
     """
     if analyze is None:
         def analyze(url: str):
@@ -463,9 +656,12 @@ def run_search_phase(layer: SearchLayer, target: str, state: dict, args,
             # closes the old context.
             return analyze_source(state["pool"].context(), url,
                                   timeout_ms=args.timeout * 1000, redact=args.redact,
-                                  seen_secrets=state["seen_secrets"])
+                                  seen_secrets=state["seen_secrets"],
+                                  js_limit=args.js_limit)
 
     for dork in state["dorks"]:
+        if dork in state["dorks_done"]:
+            continue
         state["step"] += 1
         update_progress(state)
         query = dork.format(d=target)
@@ -502,10 +698,67 @@ def run_search_phase(layer: SearchLayer, target: str, state: dict, args,
                     f"{finding['type']} -> {result.url}{C['RESET']}"
                 )
                 print(f"  {mask(finding['value'])}  |  {finding['context'][:120]}")
+        state["dorks_done"].append(dork)
+        save_state(state, args)
         time.sleep(random.uniform(args.min_delay, args.max_delay))
 
 
+def run_wayback_phase(target: str, state: dict, args) -> None:
+    """Read what the Wayback Machine kept and run the rules over it.
+
+    A list of archived file names is not a finding. Each archived file that
+    could carry a secret is fetched through the replay endpoint with the id_
+    suffix (the original bytes, no Wayback banner), scanned, and any finding
+    is reported with the original URL, the archive timestamp and the masked
+    value, so the owner can see where it was and when it was captured.
+    """
+    entries = wayback_entries(target, limit=args.wayback_limit,
+                              timeout=max(15, args.timeout))
+    state["wayback_urls"] = len(entries)
+    wanted = [entry for entry in entries if interesting(entry["url"])]
+    state["wayback_interesting"] = len(wanted)
+    print(f"{C['INFO']}Wayback: {len(entries)} archived URLs, "
+          f"{len(wanted)} worth reading{C['RESET']}")
+    if not wanted:
+        return
+
+    budget = min(len(wanted), args.wayback_files)
+    print(f"{C['INFO']}Wayback: reading up to {budget} archived files{C['RESET']}")
+    for entry in wanted[:budget]:
+        url = entry["url"]
+        stamp = entry["timestamp"]
+        if url in state["processed"]:
+            continue
+        state["processed"].add(url)
+        body = wayback_fetch(stamp, url, max_bytes=2_000_000,
+                             timeout=max(15, args.timeout))
+        state["wayback_fetched"] += 1
+        if not body:
+            continue
+        findings = scan_text(body, url, redact=args.redact,
+                             seen_secrets=state["seen_secrets"])
+        for finding in findings:
+            finding["source"] = "Wayback archive"
+            finding["archived_at"] = stamp
+            state["found"].append(finding)
+            print(f"\n{C[finding['risk']]}[{finding['risk']}] {finding['type']} -> {url}"
+                  f"{C['RESET']}")
+            print(f"  archived {stamp}  |  {mask(finding['value'])}  |  "
+                  f"{finding['context'][:100]}")
+        if not findings:
+            logging.info("Wayback copy of %s carried nothing", url)
+        # Politely: the archive is a charity, not a search engine.
+        time.sleep(2)
+
+
 def run_github_engine(target: str, state: dict, args) -> None:
+    """GitHub code search, paced, with the file content actually read.
+
+    A search hit is not a finding: the file is downloaded and scanned, and
+    only a rule that fires on the content produces a finding. GitHub allows
+    about ten code-search requests a minute, so the loop paces itself and
+    honours Retry-After instead of dying on the first 403.
+    """
     token = os.environ.get("GITHUB_TOKEN", "").strip()
     if not token:
         logging.info("GITHUB_TOKEN not set, skipping the GitHub code search engine")
@@ -513,7 +766,7 @@ def run_github_engine(target: str, state: dict, args) -> None:
     try:
         import requests
     except ImportError:
-        logging.error("requests is not installed, skipping GitHub engine (pip install -r requirements.txt)")
+        logging.error("requests is not installed, skipping GitHub engine")
         return
 
     headers = {
@@ -521,41 +774,68 @@ def run_github_engine(target: str, state: dict, args) -> None:
         "Accept": "application/vnd.github+json",
         "User-Agent": f"{TOOL_NAME}/{VERSION}",
     }
+    session = requests.Session()
     for keyword in GITHUB_PATTERNS:
         state["step"] += 1
         update_progress(state)
         query = urllib.parse.quote(f'{keyword} "{target}"')
         url = f"https://api.github.com/search/code?q={query}"
-        try:
-            response = requests.get(url, headers=headers, timeout=15)
-            if response.status_code == 200:
-                for item in response.json().get("items", []):
-                    finding = {
-                        "url": item["html_url"],
-                        "type": "GitHub Code Leak",
-                        "risk": "HIGH",
-                        "source": "GitHub API",
-                        "value": keyword,
-                        "context": f"GitHub code search hit for {keyword} in {item.get('repository', {}).get('full_name', 'unknown repo')}",
-                    }
-                    state["found"].append(finding)
-                    print(f"\n{C['HIGH']}[HIGH] GitHub Leak -> {item['html_url']}{C['RESET']}")
-            elif response.status_code in (401, 403):
-                # 401 is a bad token, 403 is the code-search rate limit. Neither
-                # gets better by sleeping inside the loop, so say so and stop.
-                logging.error(
-                    "GitHub search refused (%s): %s. Check the token scope and "
-                    "code-search limits, then rerun.",
-                    response.status_code,
-                    response.json().get("message", "no message"),
-                )
-                return
-            else:
-                logging.warning("GitHub search returned %s for %s", response.status_code, keyword)
-        except Exception as exc:                              # noqa: BLE001
-            state["errors"] += 1
-            logging.error("GitHub engine error | %s", exc)
-        time.sleep(5)
+        response = None
+        for attempt in range(3):
+            try:
+                response = session.get(url, headers=headers, timeout=20)
+            except Exception as exc:                          # noqa: BLE001
+                state["errors"] += 1
+                logging.error("GitHub engine error | %s", exc)
+                response = None
+                break
+            if response.status_code in (403, 429):
+                retry_after = response.headers.get("Retry-After", "")
+                wait = int(retry_after) if retry_after.isdigit() else 30 * (attempt + 1)
+                logging.warning("GitHub search refused (%s), waiting %ss (attempt %d of 3)",
+                                response.status_code, wait, attempt + 1)
+                if attempt == 2:
+                    logging.error("GitHub search kept refusing; stopping this engine")
+                    return
+                time.sleep(min(wait, 120))
+                continue
+            break
+        if response is None:
+            continue
+        if response.status_code == 401:
+            logging.error("GitHub rejected the token (401); stopping the GitHub engine")
+            return
+        if response.status_code != 200:
+            logging.warning("GitHub search returned %s for %s",
+                            response.status_code, keyword)
+            time.sleep(7)
+            continue
+
+        for item in response.json().get("items", []):
+            html_url = item.get("html_url", "")
+            raw_url = item.get("url", "")
+            if not raw_url:
+                continue
+            try:
+                raw = session.get(raw_url, timeout=20,
+                                  headers={**headers, "Accept": "application/vnd.github.raw"})
+            except Exception as exc:                          # noqa: BLE001
+                logging.debug("Could not read %s: %s", html_url, exc)
+                continue
+            if raw.status_code != 200:
+                continue
+            content = raw.text[:2_000_000]
+            findings = scan_text(content, html_url, redact=args.redact,
+                                 seen_secrets=state["seen_secrets"])
+            for finding in findings:
+                finding["source"] = "GitHub code search"
+                state["found"].append(finding)
+                print(f"\n{C[finding['risk']]}[{finding['risk']}] "
+                      f"{finding['type']} -> {html_url}{C['RESET']}")
+                print(f"  {mask(finding['value'])}  |  {finding['context'][:120]}")
+            if not findings:
+                logging.debug("GitHub hit for %s had no secret in it", html_url)
+        time.sleep(7)
 
 
 # --------------------------------------------------------------------------
@@ -607,6 +887,10 @@ def build_report(target: str, state: dict, args) -> dict:
             "duration_seconds": round((finished - started).total_seconds(), 1),
             "dorks": len(state["dorks"]),
             "categories": state["categories"],
+            "subdomains": len(state["subdomains"]),
+            "wayback_urls": state["wayback_urls"],
+            "wayback_interesting": state["wayback_interesting"],
+            "wayback_fetched": state["wayback_fetched"],
             "dorks_served": state["dorks_served"],
             "dorks_empty": state["dorks_empty"],
             "dorks_failed": state["dorks_failed"],
@@ -712,6 +996,34 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         "--format", choices=("json", "markdown", "both"), default="both",
         help="report format: the JSON record, the readable report, or both (default both)",
     )
+    parser.add_argument(
+        "--state", default="",
+        help="write scan progress here after every dork, so an interrupted scan can resume",
+    )
+    parser.add_argument(
+        "--resume", default="",
+        help="continue from a state file written by --state",
+    )
+    parser.add_argument(
+        "--js", type=int, default=3,
+        help="JavaScript files to read per page, 0 to skip them (default 3)",
+    )
+    parser.add_argument(
+        "--no-wayback", action="store_true",
+        help="skip the Wayback Machine archive source",
+    )
+    parser.add_argument(
+        "--wayback-limit", type=int, default=200,
+        help="archived URLs to list from the Wayback Machine (default 200)",
+    )
+    parser.add_argument(
+        "--wayback-files", type=int, default=10,
+        help="archived files to fetch and scan per run (default 10)",
+    )
+    parser.add_argument(
+        "--no-crt", action="store_true",
+        help="skip the crt.sh subdomain lookup",
+    )
     parser.add_argument("--headful", action="store_true", help="show the browser window")
     parser.add_argument("--redact", action="store_true", help="mask secret values in the report and terminal")
     parser.add_argument("--verbose", action="store_true", help="debug logging")
@@ -759,7 +1071,41 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         parser.error(str(exc))
     if args.max_queries < 0:
         parser.error("--max-queries cannot be negative")
+    if args.js < 0:
+        parser.error("--js cannot be negative")
+    if args.wayback_limit < 1:
+        parser.error("--wayback-limit must be at least 1")
+    if args.wayback_files < 1:
+        parser.error("--wayback-files must be at least 1")
+    args.js_limit = args.js
     return args
+
+
+def save_state(state: dict, args) -> None:
+    """Write what the scan has done, so Ctrl+C does not lose the findings."""
+    path = getattr(args, "state", "")
+    if not path:
+        return
+    payload = {
+        "target": state.get("target", ""),
+        "dorks_done": state["dorks_done"],
+        "processed": sorted(state["processed"]),
+        "found": state["found"],
+        "seen": sorted(state["seen_secrets"]),
+        "pages_analyzed": state["pages_analyzed"],
+    }
+    temporary = path + ".tmp"
+    try:
+        with open(temporary, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, ensure_ascii=False)
+        os.replace(temporary, path)
+    except Exception as exc:                                  # noqa: BLE001
+        logging.warning("Could not save state to %s: %s", path, exc)
+
+
+def load_state(path: str) -> dict:
+    with open(path, encoding="utf-8") as handle:
+        return json.load(handle)
 
 
 def resolve_target(args: argparse.Namespace) -> str:
@@ -769,11 +1115,15 @@ def resolve_target(args: argparse.Namespace) -> str:
             print("error: no target given and stdin is not a terminal. Try --help.", file=sys.stderr)
             raise SystemExit(2)
         target = input(f"{C['BOLD']}Target Domain : {C['RESET']}").strip()
-    target = re.sub(r"^https?://", "", target).strip("/")
-    if not target:
-        print("error: empty target", file=sys.stderr)
+    raw = re.sub(r"^https?://", "", target).strip()
+    parts = urllib.parse.urlsplit("//" + raw)
+    host = (parts.hostname or "").lower().strip(".")
+    if not host:
+        print(f"error: {target!r} has no host name", file=sys.stderr)
         raise SystemExit(2)
-    return target
+    if parts.path.strip("/"):
+        print(f"{C['MEDIUM']}note: {target} is a path; scanning the host {host}{C['RESET']}")
+    return host
 
 
 def print_budget(args, dorks: list[str], github_on: bool) -> None:
@@ -871,7 +1221,28 @@ def main(argv: list[str] | None = None) -> int:
         "queries_sent": 0,
         "browser_rotations": 0,
         "browser": "",
+        "target": target,
+        "dorks_done": [],
+        "subdomains": [],
+        "wayback_urls": 0,
+        "wayback_interesting": 0,
+        "wayback_fetched": 0,
     }
+
+    if args.resume:
+        try:
+            previous = load_state(args.resume)
+        except Exception as exc:                              # noqa: BLE001
+            logging.error("Could not read the state file %s: %s", args.resume, exc)
+            return 2
+        state["found"] = previous.get("found", [])
+        state["processed"] = set(previous.get("processed", []))
+        state["seen_secrets"] = set(previous.get("seen", []))
+        state["dorks_done"] = previous.get("dorks_done", [])
+        state["pages_analyzed"] = previous.get("pages_analyzed", 0)
+        print(f"{C['INFO']}Resuming: {len(state['found'])} findings and "
+              f"{len(state['dorks_done'])} dorks already done{C['RESET']}")
+
     print_budget(args, dorks, github_on)
 
     try:
@@ -900,7 +1271,15 @@ def main(argv: list[str] | None = None) -> int:
                     "report a clean target."
                 )
 
+            if not args.no_crt:
+                state["subdomains"] = crtsh_subdomains(target, timeout=args.timeout)
+                if state["subdomains"]:
+                    print(f"{C['INFO']}crt.sh: {len(state['subdomains'])} subdomains, "
+                          f"e.g. {', '.join(state['subdomains'][:5])}{C['RESET']}")
+
             run_search_phase(layer, target, state, args)
+            if not args.no_wayback:
+                run_wayback_phase(target, state, args)
             if github_on:
                 run_github_engine(target, state, args)
             state["providers"] = layer.report()

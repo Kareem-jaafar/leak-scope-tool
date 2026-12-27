@@ -119,6 +119,18 @@ def translate(query: str, operators: frozenset) -> tuple[str, list[str]]:
     return " ".join(tokens), missing
 
 
+SCRIPT_BLOCK = re.compile(r"<(script|noscript|template)\b[^>]*>.*?</\1\s*>", re.I | re.S)
+
+
+def visible_text(html: str) -> str:
+    """The text a reader would see: no script, noscript or template bodies.
+
+    "Please enable JavaScript" is a <noscript> line on a perfectly good page;
+    reading it as a challenge is how a working page gets thrown away.
+    """
+    return SCRIPT_BLOCK.sub(" ", html or "")
+
+
 def looks_blocked(status_code: int, url: str, text: str) -> str:
     """Return a reason string when a response is a challenge, not a result page."""
     lowered_url = (url or "").lower()
@@ -126,7 +138,7 @@ def looks_blocked(status_code: int, url: str, text: str) -> str:
         return "redirected to a captcha page"
     if status_code in (403, 429):
         return f"HTTP {status_code}"
-    head = (text or "")[:6000].lower()
+    head = visible_text(text)[:6000].lower()
     for marker in BLOCK_MARKERS:
         if marker in head:
             return f"page contains {marker!r}"
@@ -557,6 +569,12 @@ class BrowserProvider(SearchProvider):
         return ""
 
     def _open(self, url: str):
+        """Load a result page and hand back the page plus any block suspicion.
+
+        The suspicion is only acted on by _settle, once we know whether the
+        page produced usable results. A page that answered with results is
+        never reported as blocked.
+        """
         context = self.browser.context()
         if context is None:
             detail = "; ".join(f"{name}: {reason}" for name, reason in self.browser.errors)
@@ -575,9 +593,25 @@ class BrowserProvider(SearchProvider):
         except Exception:                                     # noqa: BLE001
             reason = ""
         if reason:
+            logging.debug("%s looked blocked (%s); checking for results first", self.name, reason)
+        return page, reason
+
+    def _settle(self, page, reason: str, results: list) -> list:
+        """Close the page and decide: results win, then a block, then empty."""
+        url = ""
+        try:
+            url = page.url
+        except Exception:                                     # noqa: BLE001
+            pass
+        try:
             page.close()
-            raise ProviderBlocked(f"{reason} ({page.url[:120]})")
-        return page
+        except Exception:                                     # noqa: BLE001
+            pass
+        if results:
+            return results
+        if reason:
+            raise ProviderBlocked(f"{reason} ({url[:120]})")
+        return []
 
     @staticmethod
     def anchors(page, selector: str = "a") -> list[tuple[str, str]]:
@@ -596,22 +630,19 @@ class StartpageProvider(BrowserProvider):
 
     def search(self, query: str, limit: int) -> list[SearchResult]:
         url = "https://www.startpage.com/sp/search?query=" + urllib.parse.quote_plus(query)
-        page = self._open(url)
-        try:
-            results: list[SearchResult] = []
-            for block in page.query_selector_all("div.result"):
-                anchor = block.query_selector("a.result-link")
-                if anchor is None:
-                    continue
-                href = anchor.get_attribute("href") or ""
-                if not href.startswith("http") or "startpage.com" in href:
-                    continue
-                results.append(SearchResult(href, (anchor.inner_text() or "").strip(), self.name))
-                if len(results) >= limit:
-                    break
-            return results
-        finally:
-            page.close()
+        page, reason = self._open(url)
+        results: list[SearchResult] = []
+        for block in page.query_selector_all("div.result"):
+            anchor = block.query_selector("a.result-link")
+            if anchor is None:
+                continue
+            href = anchor.get_attribute("href") or ""
+            if not href.startswith("http") or "startpage.com" in href:
+                continue
+            results.append(SearchResult(href, (anchor.inner_text() or "").strip(), self.name))
+            if len(results) >= limit:
+                break
+        return self._settle(page, reason, results)
 
 
 class BraveProvider(BrowserProvider):
@@ -621,18 +652,15 @@ class BraveProvider(BrowserProvider):
 
     def search(self, query: str, limit: int) -> list[SearchResult]:
         url = "https://search.brave.com/search?q=" + urllib.parse.quote_plus(query)
-        page = self._open(url)
-        try:
-            results: list[SearchResult] = []
-            for href, title in self.anchors(page, "#results a[href^='http']"):
-                if "brave.com" in href:
-                    continue
-                results.append(SearchResult(href, title, self.name))
-                if len(results) >= limit:
-                    break
-            return results
-        finally:
-            page.close()
+        page, reason = self._open(url)
+        results: list[SearchResult] = []
+        for href, title in self.anchors(page, "#results a[href^='http']"):
+            if "brave.com" in href:
+                continue
+            results.append(SearchResult(href, title, self.name))
+            if len(results) >= limit:
+                break
+        return self._settle(page, reason, results)
 
 
 class YandexProvider(BrowserProvider):
@@ -642,22 +670,19 @@ class YandexProvider(BrowserProvider):
 
     def search(self, query: str, limit: int) -> list[SearchResult]:
         url = "https://yandex.com/search/?text=" + urllib.parse.quote_plus(query)
-        page = self._open(url)
-        try:
-            results: list[SearchResult] = []
-            for block in page.query_selector_all("li.serp-item"):
-                anchor = block.query_selector("a[href^='http']")
-                if anchor is None:
-                    continue
-                href = anchor.get_attribute("href") or ""
-                if "yandex." in href:
-                    continue
-                results.append(SearchResult(href, (anchor.inner_text() or "").strip(), self.name))
-                if len(results) >= limit:
-                    break
-            return results
-        finally:
-            page.close()
+        page, reason = self._open(url)
+        results: list[SearchResult] = []
+        for block in page.query_selector_all("li.serp-item"):
+            anchor = block.query_selector("a[href^='http']")
+            if anchor is None:
+                continue
+            href = anchor.get_attribute("href") or ""
+            if "yandex." in href:
+                continue
+            results.append(SearchResult(href, (anchor.inner_text() or "").strip(), self.name))
+            if len(results) >= limit:
+                break
+        return self._settle(page, reason, results)
 
 
 class GoogleProvider(BrowserProvider):
@@ -677,23 +702,20 @@ class GoogleProvider(BrowserProvider):
 
     def search(self, query: str, limit: int) -> list[SearchResult]:
         url = "https://www.google.com/search?q=" + urllib.parse.quote_plus(query)
-        page = self._open(url)
-        try:
-            results: list[SearchResult] = []
-            seen: set[str] = set()
-            for href, title in self.anchors(page, "#search a[href], #rso a[href]"):
-                real = self.unwrap(href)
-                if not real.startswith("http") or "google." in urllib.parse.urlsplit(real).netloc:
-                    continue
-                if real in seen:
-                    continue
-                seen.add(real)
-                results.append(SearchResult(real, title, self.name))
-                if len(results) >= limit:
-                    break
-            return results
-        finally:
-            page.close()
+        page, reason = self._open(url)
+        results: list[SearchResult] = []
+        seen: set[str] = set()
+        for href, title in self.anchors(page, "#search a[href], #rso a[href]"):
+            real = self.unwrap(href)
+            if not real.startswith("http") or "google." in urllib.parse.urlsplit(real).netloc:
+                continue
+            if real in seen:
+                continue
+            seen.add(real)
+            results.append(SearchResult(real, title, self.name))
+            if len(results) >= limit:
+                break
+        return self._settle(page, reason, results)
 
 
 # --------------------------------------------------------------------------

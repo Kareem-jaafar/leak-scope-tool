@@ -6,7 +6,7 @@ You give it a domain. It runs a library of search dorks against that domain thro
 
 It only reads public search results. It does not exploit anything, brute force, log in, crawl a site, or bypass authentication.
 
-**Version 2.1**
+**Version 2.2**
 
 ---
 
@@ -43,11 +43,14 @@ python3 recon-leaks.py example.com
 ## How a scan runs
 
 1. **Pick the dorks.** The library has 108 dorks in 9 categories, plus 56 GitHub code-search patterns. `--list-dorks` prints them. `--category env-config` runs one category; the default runs all of them.
-2. **Check the providers.** Every provider answers one canary query (`site:example.com`) before the scan trusts it with a dork. A provider that is challenged, returns nothing, or returns results off that site is disabled for the run, with the reason recorded.
+2. **Collect subdomains.** crt.sh lists every host name a certificate was issued for, which is a free map of the target's forgotten corners.
+3. **Check the providers.** Every provider answers one canary query (`site:example.com`) before the scan trusts it with a dork. A provider that is challenged, returns nothing, or returns results off that site is disabled for the run, with the reason recorded.
 3. **Run each dork.** The providers are tried in order. A captcha, a consent wall, a 403 or a 429 moves to the next provider. A provider that answers with results but none on the target domain is treated as broken, not empty, because that is what silently ignoring `site:` looks like.
 4. **Read the pages.** In-scope result links are opened once each (deduplicated across dorks and providers), up to `--max-pages` per dork, skipping images, video, PDFs, archives and fonts, and pages over 2 MB.
 5. **Filter.** Each match must pass its rule's gate, a structural check for that secret type, the placeholder and known-example lists, and a documentation-context check.
-6. **Write the reports.** A JSON record for machines, a Markdown report for people.
+6. **Read the archive.** The Wayback Machine's CDX API lists every URL it kept for the domain; the ones that look like env files, SQL dumps, keys, git metadata or backups are read directly. Files that were deleted from the site years ago are still there.
+7. **Read the page's JavaScript.** Up to `--js` script files per page, from the same host, are downloaded and scanned, because API keys and config are usually shipped there.
+8. **Write the reports.** A JSON record for machines, a Markdown report for people.
 
 Each provider is paced: 1s between API calls, 2s between plain-HTTP queries, 4s between browser queries. Each dork is separated by a random pause (`--min-delay` / `--max-delay`).
 
@@ -60,6 +63,10 @@ Each provider is paced: 1s between API calls, 2s between plain-HTTP queries, 4s 
 | Private Key | CRITICAL | `-----BEGIN ... PRIVATE KEY-----` blocks | entropy ≥ 4.0 | body is 64+ chars of base64 material |
 | Database URL | CRITICAL | `mysql://`, `postgres://`, `mongodb://`, `redis://` with `user:password@` | shape | the URL parses and carries both parts |
 | AWS Access Key | HIGH | `AKIA` + 16 uppercase letters/digits | entropy ≥ 3.5 | exactly 20 chars in that shape |
+| AWS Secret Key | CRITICAL | `aws_secret_access_key` assigned a 40-character value | entropy ≥ 3.5 | exactly 40 characters of base64 material |
+| Stripe Secret Key | CRITICAL | `sk_live_` + 24 or more alphanumerics | entropy ≥ 3.5 | `sk_live_` and the full length |
+| Slack Token | HIGH | `xoxb-`, `xoxp-`, `xoxa-`, `xoxr-`, `xoxs-` tokens | entropy ≥ 3.0 | the prefix and the token body |
+| GitHub Token | HIGH | `ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_` + 36 characters | entropy ≥ 3.5 | exactly 40 characters |
 | Firebase API Key | HIGH | `AIza` + 35 characters | entropy ≥ 3.5 | exactly 39 chars in that shape |
 | Generic Password | MEDIUM | `password=`, `passwd:`, `pwd =` with 6+ characters | shape | not digits only, not a URL, not a variable |
 
@@ -138,6 +145,12 @@ A site that challenges chromium often does not challenge firefox. The rotation i
 | `--providers-per-dork` | `3` | How many providers may be tried for one dork. |
 | `--provider-fail-limit` | `2` | Disable a provider after this many failures in a row. |
 | `--max-queries` | `0` | Stop sending queries after this many. `0` means no limit. |
+| `--js` | `3` | JavaScript files read per page. `0` skips them. |
+| `--state` | | Write progress here after every dork, so an interrupted scan can be resumed. |
+| `--resume` | | Continue from a state file written by `--state`. |
+| `--no-wayback` | off | Skip the Wayback Machine source. |
+| `--wayback-limit` | `200` | Archived URLs to list from the Wayback Machine. |
+| `--no-crt` | off | Skip the crt.sh subdomain lookup. |
 | `--timeout` | `25` | Per page and per query timeout in seconds. |
 | `--max-pages` | `25` | Pages analysed per dork. |
 | `--min-delay` / `--max-delay` | `5` / `10` | Pause in seconds between dorks. |
@@ -188,7 +201,7 @@ A dork can cost up to `--providers-per-dork` queries plus one canary per provide
 ```json
 {
     "tool": "LeakScope",
-    "version": "2.1",
+    "version": "2.2",
     "scan": {
         "target": "example.com",
         "dorks": 12,
@@ -265,6 +278,7 @@ and exits `3`, with the per-provider reason above it and in the report. That is 
 | `search_layer.py` | Providers, the canary, failover, pacing, browser rotation. |
 | `dorks.py` | The dork library and the GitHub patterns. |
 | `report.py` | The readable report. |
+| `sources.py` | The Wayback Machine and crt.sh sources. |
 | `requirements.txt` | `playwright`, `requests`. |
 
 Each run also writes `leakscope.log` next to the report.
@@ -282,6 +296,12 @@ Each run also writes `leakscope.log` next to the report.
 **The scan is slow** — read the budget block. 108 dorks at 4s per browser query is minutes of waiting by design; run one category, or set an API key.
 
 **Report name looks odd** — the filename is built from a sanitised target plus a UTC timestamp. Use `-o` to name it yourself.
+
+## Passive, but not fully passive
+
+Be clear about what the default mode does. LeakScope never exploits anything, never logs in, never brute forces and never bypasses a check, but **the default mode does visit the target's own pages**: every result link that points at the target is opened in the browser and read, the JavaScript those pages load is downloaded, and the Wayback Machine's copy of the target's old files is read. That traffic comes from your address and shows up in the target's logs.
+
+Treat a scan as activity on the target, not as a read of a public index. Use it on assets you own or are authorised to assess.
 
 ## Scope and responsible use
 
