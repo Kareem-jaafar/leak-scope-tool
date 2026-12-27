@@ -257,22 +257,6 @@ and exits `3`, with the per-provider reason above it and in the report. That is 
 
 ---
 
-## Tests
-
-Three suites, all offline: no browser, no network, no search engine.
-
-```bash
-python3 test_rules.py            # the five rules, the placeholder filter, redaction
-python3 test_search.py           # failover, canary, browser rotation, pacing, budget, exit codes
-python3 test_false_positives.py  # known examples, structural checks, docs context, dedup, report shape
-```
-
-`test_rules.py` feeds two local pages into the scanner: `fixture.html` with one example of each secret type, and `clean.html` full of placeholders, which must produce zero findings.
-
-`test_search.py` uses fake providers to drive the paths that are hard to reproduce on demand: a captcha, an empty answer, a provider that ignores `site:`, a browser that has to rotate, a spent query budget.
-
-`test_false_positives.py` proves each filter fires: AWS's own example key, a short AKIA value, an incomplete private key, a credential-less connection string, a value inside an explaining sentence, the same secret on two pages, and the shape of the generated report.
-
 ## Files
 
 | File | Purpose |
@@ -282,8 +266,6 @@ python3 test_false_positives.py  # known examples, structural checks, docs conte
 | `dorks.py` | The dork library and the GitHub patterns. |
 | `report.py` | The readable report. |
 | `requirements.txt` | `playwright`, `requests`. |
-| `test_rules.py`, `test_search.py`, `test_false_positives.py` | The offline tests. |
-| `demo_failover.py` | A deterministic failover run: Google blocked, a local index serving, findings found. |
 
 Each run also writes `leakscope.log` next to the report.
 
