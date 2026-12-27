@@ -143,16 +143,26 @@ def headline(findings) -> str:
 
 def finding_block(index: int, finding: dict) -> list[str]:
     why, fix = GUIDANCE.get(finding.get("type", ""), ("", ""))
+    identifier = finding.get("id") or f"F-{index:03d}"
     lines = [
-        f"### {index}. {finding.get('type', 'Finding')} - {finding.get('risk', 'LOW')} "
+        f"### {identifier}. {finding.get('type', 'Finding')} - {finding.get('risk', 'LOW')} "
         f"(confidence {finding.get('confidence', 'LOW')})",
         "",
+        f"- **ID:** {identifier}",
+        f"- **Category:** {finding.get('category', 'other')} "
+        f"(`{finding.get('pattern', '')}`)",
+        f"- **Verification:** {finding.get('verification', 'not verified')}",
         f"- **URL:** {finding.get('url', '')}",
         f"- **Value (masked):** `{finding.get('value', '')}`",
         f"- **Found via:** {finding.get('source', '')}",
     ]
     if finding.get("context"):
         lines.append(f"- **Context:** `{finding.get('context', '')}`")
+    reasons = finding.get("confidence_reasons") or []
+    if reasons:
+        lines.append(f"- **Why this confidence:** {finding.get('confidence', 'LOW')} "
+                     f"(score {finding.get('confidence_score', '?')}): "
+                     + "; ".join(reasons))
     if why:
         lines += ["", f"**Why it matters.** {why}"]
     if fix:
@@ -166,12 +176,27 @@ def markdown_report(report: dict) -> str:
     search = report.get("search", {})
     findings = rank(report.get("findings", []))
     counts = severity_counts(findings)
+    status = scan.get("status", "complete")
     lines = [
         f"# LeakScope report - {scan.get('target', '')}",
         "",
         f"Generated {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')} by "
         f"{report.get('tool', 'LeakScope')} {report.get('version', '')}.",
         "",
+    ]
+    if status == "interrupted":
+        lines += [
+            "> **This scan was interrupted before it finished.** Every count below is a",
+            "> partial result: an empty section does not mean the target is clean.",
+            "",
+        ]
+    elif status == "incomplete":
+        lines += [
+            "> **This scan is incomplete: no search provider could run a single dork.**",
+            "> Nothing below is coverage of the target.",
+            "",
+        ]
+    lines += [
         "## Executive summary",
         "",
         f"**{headline(findings)}**",
@@ -185,7 +210,10 @@ def markdown_report(report: dict) -> str:
                 lines.append(f"| {level} | {counts[level]} |")
         lines.append("")
     lines += [
-        f"- Pages analysed: **{scan.get('pages_analyzed', 0)}** across "
+        f"- Status: **{status}**"
+        + (" (partial results only)" if status == "interrupted" else ""),
+        f"- Pages analysed: **{scan.get('pages_analyzed', 0)}** of "
+        f"{scan.get('pages_attempted', scan.get('pages_analyzed', 0))} attempted, across "
         f"{scan.get('dorks_served', 0)} of {scan.get('dorks', 0)} dorks answered.",
         f"- Providers that served results: "
         f"{', '.join(f'{k} ({v})' for k, v in (search.get('dorks_served_by') or {}).items()) or 'none'}.",
@@ -201,12 +229,38 @@ def markdown_report(report: dict) -> str:
         for index, finding in enumerate(findings, 1):
             lines += finding_block(index, finding)
 
-    lines += ["## Appendix: every finding", "", "| # | Severity | Confidence | Type | URL |",
-              "|---|---|---|---|---|"]
+    javascript = report.get("javascript") or {}
+    endpoints = javascript.get("endpoints") or []
+    public_config = javascript.get("public_config") or {}
+    review = javascript.get("review") or {}
+    if endpoints or public_config or review:
+        lines += ["## JavaScript intelligence", "",
+                  "Read as text from the scripts the pages load. Nothing here is a "
+                  "finding on its own: an endpoint is a route, and a configuration "
+                  "name is a name.", ""]
+        if endpoints:
+            lines += [f"- **Endpoints seen ({len(endpoints)}):** "
+                      + ", ".join(f"`{endpoint}`" for endpoint in endpoints[:15])
+                      + (" ..." if len(endpoints) > 15 else "")]
+        if public_config:
+            lines += [f"- **Public configuration ({len(public_config)}):** "
+                      + ", ".join(f"`{name}`" for name in list(public_config)[:15])]
+        if review:
+            lines += [f"- **Worth reviewing ({len(review)}):** "
+                      + ", ".join(f"`{name}`" for name in list(review)[:15]),
+                      "  These names say the value should not be public. The value is "
+                      "masked here and is not proof of a leak: check the source."]
+        lines.append("")
+
+    lines += ["## Appendix: every finding", "",
+              "| ID | Severity | Confidence | Category | Type | Verification | URL |",
+              "|---|---|---|---|---|---|---|"]
     for index, finding in enumerate(findings, 1):
+        identifier = finding.get("id") or f"F-{index:03d}"
         lines.append(
-            f"| {index} | {finding.get('risk', '')} | {finding.get('confidence', '')} | "
-            f"{finding.get('type', '')} | {finding.get('url', '')} |"
+            f"| {identifier} | {finding.get('risk', '')} | {finding.get('confidence', '')} | "
+            f"{finding.get('category', 'other')} | {finding.get('type', '')} | "
+            f"{finding.get('verification', 'not verified')} | {finding.get('url', '')} |"
         )
     lines.append("")
 
@@ -222,9 +276,13 @@ def markdown_report(report: dict) -> str:
         f"- Subdomains scanned in the archive: {len(scan.get('subdomains_scanned') or [])}",
         # Read as one sum: answered + failed = total, and the empty ones are
         # called out inside answered, not added on top of it.
+        # Every dork is in exactly one of these four states, so the line adds
+        # up: answered + failed + skipped + not attempted = total.
         f"- Dorks: {scan.get('dorks', 0)} total = {scan.get('dorks_served', 0)} "
         f"answered ({scan.get('dorks_empty', 0)} of them with no results) "
-        f"+ {scan.get('dorks_failed', 0)} failed",
+        f"+ {scan.get('dorks_failed', 0)} failed "
+        f"+ {scan.get('dorks_skipped', 0)} skipped (query budget) "
+        f"+ {scan.get('dorks_not_attempted', 0)} not attempted",
         f"- Queries sent: {search.get('queries_sent', 0)}",
         f"- Browser: {search.get('browser', '')}",
         "",

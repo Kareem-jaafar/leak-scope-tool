@@ -19,6 +19,8 @@ import logging
 import time
 import urllib.parse
 
+import netguard
+
 try:
     import requests
 except ImportError:  # the scan still runs without them
@@ -26,27 +28,35 @@ except ImportError:  # the scan still runs without them
 
 USER_AGENT = "LeakScope/2.4 (+passive OSINT)"
 
-# Path fragments worth pulling out of an archive listing. These are the files
-# that carry secrets and that nobody remembers are still there.
-INTERESTING_SUFFIXES = (
-    ".env", ".sql", ".bak", ".backup", ".old", ".log", ".txt", ".json", ".yml",
-    ".yaml", ".ini", ".config", ".conf", ".properties", ".key", ".pem", ".pfx",
-    ".p12", ".ppk", ".zip", ".tar", ".gz", ".7z", ".sqlite", ".db",
+# One table decides what an archived file is worth. Three things are derived
+# from it - the filter the archive applies, the local path check, and the set of
+# files that are listed but never read as text - so the three cannot drift apart
+# the way they did when each was a separate list.
+TEXT_EXTENSIONS = (
+    "env", "sql", "bak", "backup", "old", "log", "yml", "yaml", "ini", "conf",
+    "config", "properties", "key", "pem", "ppk", "txt", "json", "xml", "csv",
 )
+# Containers and databases. They can hold secrets - a SQLite file is where a
+# scraper's dump ends up, a .p12 is a certificate bundle - but read as text they
+# produce noise, so they are listed in the report and never downloaded.
+BINARY_EXTENSIONS = (
+    "sqlite", "sqlite3", "db", "p12", "pfx", "jks", "zip", "tar", "gz", "7z",
+    "tgz",
+)
+# Names that carry a secret without having an extension at all.
+INTERESTING_NAMES = (
+    ".env.", ".git/config", ".git/head", ".git-credentials", ".svn/entries",
+    ".svn/wc.db", "id_rsa", "wp-config.php",
+)
+# Directory and file-name fragments that are worth a look whatever the ending.
 INTERESTING_FRAGMENTS = (
-    ".git/config", ".git/head", ".svn/entries", ".svn/wc.db", ".hg/", ".bzr/",
-    "backup", "dump", "debug", "phpinfo", "server-status", "/logs/", "wp-config",
-    "id_rsa", "credentials", "secret", ".env.",
+    "backup", "dump", "debug", "phpinfo", "server-status", "/logs/",
+    "credentials", "secret", ".hg/", ".bzr/",
 )
 
-# Files whose contents are not text. They can hold secrets (a SQLite database
-# is where a scraper's dumps end up, a .p12 is a certificate bundle), but a
-# database read as text produces noise, not leaks. They are listed in the
-# report and left alone.
-BINARY_SUFFIXES = (
-    ".sqlite", ".sqlite3", ".db", ".p12", ".pfx", ".jks", ".zip", ".tar",
-    ".gz", ".7z", ".tgz",
-)
+ALL_EXTENSIONS = TEXT_EXTENSIONS + BINARY_EXTENSIONS
+INTERESTING_SUFFIXES = tuple("." + extension for extension in ALL_EXTENSIONS)
+BINARY_SUFFIXES = tuple("." + extension for extension in BINARY_EXTENSIONS)
 
 
 def is_binary_file(url: str) -> bool:
@@ -58,19 +68,31 @@ def is_binary_file(url: str) -> bool:
 def interesting(url: str) -> bool:
     """True when an archived URL looks like the kind of file worth reading."""
     path = urllib.parse.urlsplit(url).path.lower()
-    return path.endswith(INTERESTING_SUFFIXES) or any(f in path for f in INTERESTING_FRAGMENTS)
+    if path.endswith(INTERESTING_SUFFIXES):
+        return True
+    return any(name in path for name in INTERESTING_NAMES + INTERESTING_FRAGMENTS)
 
 
-# The archive applies this pattern itself, so it has to describe the end of the
-# path rather than a known extension. .git/config, .git-credentials, id_rsa and
-# .env.production carry secrets and either have no extension or hide behind a
-# suffix that a bare extension list never matches.
-WAYBACK_PATH_FILTER = (
-    r"original:(?i).*(\.(env|sql|bak|backup|old|log|ya?ml|ini|"
-    r"conf|config|properties|key|pem|ppk|txt|json|xml|csv)"
-    r"|\.env\.[\w.-]+|\.git/(config|head)|\.git-credentials"
-    r"|\.svn/entries|id_rsa|wp-config\.php[~.\w]*)(\?.*)?$"
-)
+def _archive_path_pattern() -> str:
+    """The end-of-path pattern the archive itself applies.
+
+    Built from the same table as interesting(), so a type added to one is
+    matched by the other. It describes the end of the path rather than a known
+    extension, because .git/config, id_rsa and .env.production carry secrets
+    and either have no extension or hide behind a suffix.
+    """
+    extensions = "|".join(ALL_EXTENSIONS)
+    # Written out rather than escaped, so the pattern stays readable in a log.
+    names = r"\.git/config|\.git/head|\.git-credentials|\.svn/entries|id_rsa"
+    return (
+        r"original:(?i).*(\.(" + extensions + r")"
+        r"|\.env\.[\w.-]+"
+        r"|" + names +
+        r"|wp-config\.php[~.\w]*)(\?.*)?$"
+    )
+
+
+WAYBACK_PATH_FILTER = _archive_path_pattern()
 
 
 def wayback_entries(domain: str, limit: int = 200, timeout: int = 30) -> list[dict]:
@@ -91,30 +113,34 @@ def wayback_entries(domain: str, limit: int = 200, timeout: int = 30) -> list[di
         ("collapse", "urlkey"),
         ("limit", str(max(1, limit))),
     ]
-    response = None
+    endpoint = ("https://web.archive.org/cdx/search/cdx?"
+                + urllib.parse.urlencode(params))
+    result = None
     for attempt in range(3):
         try:
-            response = requests.get("https://web.archive.org/cdx/search/cdx",
-                                    params=params, timeout=timeout,
+            result = netguard.fetch(endpoint, timeout=timeout, max_bytes=8_000_000,
                                     headers={"User-Agent": USER_AGENT})
+        except netguard.UnsafeURL as exc:
+            logging.warning("Wayback CDX refused: %s", exc)
+            return []
         except Exception as exc:                              # noqa: BLE001
             logging.warning("Wayback CDX failed (attempt %d): %s", attempt + 1, exc)
-            response = None
+            result = None
         # 429 and 503 are the archive asking for a pause, not an error.
-        if response is not None and response.status_code in (429, 503):
+        if result is not None and result.status in (429, 503):
             wait = 10 * (attempt + 1)
             logging.warning("Wayback CDX is busy (%s), waiting %ss",
-                            response.status_code, wait)
+                            result.status, wait)
             time.sleep(wait)
             continue
         break
-    if response is None:
+    if result is None:
         return []
-    if response.status_code != 200:
-        logging.warning("Wayback CDX returned %s", response.status_code)
+    if result.status != 200:
+        logging.warning("Wayback CDX returned %s", result.status)
         return []
     try:
-        rows = json.loads(response.text or "[]")
+        rows = json.loads(result.text or "[]")
     except ValueError:
         logging.warning("Wayback CDX returned something that is not JSON")
         return []
@@ -133,8 +159,19 @@ def wayback_entries(domain: str, limit: int = 200, timeout: int = 30) -> list[di
     return entries
 
 
+def _host_in_scope(url: str, scope: str) -> bool:
+    """True when the URL's host is the scope or a subdomain of it."""
+    if not scope:
+        return True
+    host = netguard.normalize_host(urllib.parse.urlsplit(url).hostname or "")
+    limit = netguard.normalize_host(scope)
+    if not host or not limit:
+        return False
+    return host == limit or host.endswith("." + limit)
+
+
 def wayback_fetch(timestamp: str, url: str, max_bytes: int = 2_000_000,
-                  timeout: int = 30) -> str:
+                  timeout: int = 30, scope: str = "") -> str:
     """The archived body, exactly as it was captured.
 
     The id_ suffix on the timestamp asks the replay endpoint for the original
@@ -147,47 +184,50 @@ def wayback_fetch(timestamp: str, url: str, max_bytes: int = 2_000_000,
     """
     if requests is None or not timestamp:
         return ""
+    if urllib.parse.urlsplit(url).scheme.lower() not in ("http", "https"):
+        logging.info("Wayback replay skipped %s: not an http URL", url)
+        return ""
+    # The listing is the archive's answer, not proof that the row belongs to
+    # this target: check the archived URL itself before reading it.
+    if not _host_in_scope(url, scope):
+        logging.warning("Wayback replay skipped %s: outside the scan scope %s", url, scope)
+        return ""
     replay = f"https://web.archive.org/web/{timestamp}id_/{url}"
     try:
-        response = requests.get(replay, timeout=timeout, stream=True,
+        result = netguard.fetch(replay, timeout=timeout, max_bytes=max_bytes,
                                 headers={"User-Agent": USER_AGENT})
+    except netguard.UnsafeURL as exc:
+        logging.warning("Wayback replay refused for %s: %s", url, exc)
+        return ""
     except Exception as exc:                                  # noqa: BLE001
         logging.warning("Wayback replay failed for %s: %s", url, exc)
         return ""
-    if response.status_code != 200:
-        logging.info("Wayback replay %s returned %s", url, response.status_code)
+    if result.status != 200:
+        logging.info("Wayback replay %s returned %s", url, result.status)
         return ""
-    chunks: list[bytes] = []
-    total = 0
-    try:
-        for chunk in response.iter_content(65536):
-            total += len(chunk)
-            if total > max_bytes:
-                logging.info("Wayback copy of %s is over the byte cap", url)
-                break
-            chunks.append(chunk)
-    finally:
-        response.close()
-    return b"".join(chunks).decode("utf-8", "replace")
+    return result.body.decode("utf-8", "replace")
 
 
 def crtsh_subdomains(domain: str, timeout: int = 30) -> list[str]:
     """Every host name crt.sh has seen a certificate for, apex excluded."""
     if requests is None:
         return []
+    endpoint = "https://crt.sh/?" + urllib.parse.urlencode(
+        {"q": f"%.{domain}", "output": "json"})
     try:
-        response = requests.get(
-            "https://crt.sh/", params={"q": f"%.{domain}", "output": "json"},
-            timeout=timeout, headers={"User-Agent": USER_AGENT},
-        )
+        result = netguard.fetch(endpoint, timeout=timeout, max_bytes=4_000_000,
+                                headers={"User-Agent": USER_AGENT})
+    except netguard.UnsafeURL as exc:
+        logging.warning("crt.sh refused: %s", exc)
+        return []
     except Exception as exc:                                  # noqa: BLE001
         logging.warning("crt.sh failed: %s", exc)
         return []
-    if response.status_code != 200:
-        logging.warning("crt.sh returned %s", response.status_code)
+    if result.status != 200:
+        logging.warning("crt.sh returned %s", result.status)
         return []
     try:
-        rows = json.loads(response.text or "[]")
+        rows = json.loads(result.text or "[]")
     except ValueError:
         logging.warning("crt.sh returned something that is not JSON")
         return []

@@ -22,12 +22,15 @@ serves a challenge the layer moves to the next provider.
 from __future__ import annotations
 
 import base64
+import json
 import logging
 import os
 import re
 import time
 import urllib.parse
 from dataclasses import dataclass, field
+
+import netguard
 
 try:
     import requests
@@ -56,11 +59,25 @@ BLOCK_MARKERS = (
 
 
 class ProviderBlocked(Exception):
-    """The provider refused to answer (challenge, consent wall, 403, 429, network)."""
+    """The provider refused to answer (challenge, consent wall, 403, 429, network).
+
+    reason separates the two cases that used to be one: "blocked" is a refusal
+    that will not change during the run (a challenge, a 403), "rate-limited" and
+    "unavailable" are transient and worth another try later.
+    """
+
+    def __init__(self, message: str, reason: str = "blocked", retry_after: float = 0.0):
+        super().__init__(message)
+        self.reason = reason
+        self.retry_after = retry_after
 
 
 class ProviderUnusable(Exception):
     """The provider answered, but the answer cannot be trusted or parsed."""
+
+    def __init__(self, message: str, reason: str = "unusable"):
+        super().__init__(message)
+        self.reason = reason
 
 
 @dataclass(frozen=True)
@@ -70,6 +87,34 @@ class SearchResult:
     provider: str = ""
 
 
+# Provider health. These are the states the scan distinguishes; a provider is
+# only kept out of the rotation for a reason that will not change by itself.
+HEALTH_OPERATIONAL = "operational"        # not checked yet, nothing known against it
+HEALTH_CONFIRMED = "confirmed"            # answered the canary and honoured site:
+HEALTH_INCONCLUSIVE = "inconclusive"      # canary told us nothing; still usable
+HEALTH_UNAVAILABLE = "unavailable"        # transient: 5xx, timeout, rate limit
+HEALTH_BLOCKED = "blocked"                # a challenge or a 403: it will not change
+HEALTH_MISCONFIGURED = "misconfigured"    # no key, no instance, bad configuration
+HEALTH_DISABLED = "disabled"              # too many failures in a row, or it ignored site:
+
+# A provider that refused one query is still asked the next one: a challenge
+# can be per-query, and only the fail_limit (or a proven operator ignore) takes
+# a provider out of the run.
+USABLE_HEALTH = frozenset({HEALTH_OPERATIONAL, HEALTH_CONFIRMED, HEALTH_INCONCLUSIVE,
+                           HEALTH_UNAVAILABLE, HEALTH_BLOCKED})
+
+# Which health a failure reason leaves behind. "blocked" and "misconfigured"
+# take the provider out of the run; a transient failure does not.
+FAILURE_HEALTH = {
+    "blocked": HEALTH_BLOCKED,
+    "rate-limited": HEALTH_UNAVAILABLE,
+    "unavailable": HEALTH_UNAVAILABLE,
+    "network": HEALTH_UNAVAILABLE,
+    "unusable": HEALTH_UNAVAILABLE,
+    "misconfigured": HEALTH_MISCONFIGURED,
+}
+
+
 @dataclass
 class ProviderState:
     """What happened to one provider during one scan."""
@@ -77,8 +122,8 @@ class ProviderState:
     name: str
     kind: str
     operators: frozenset = OPERATORS
-    status: str = "ready"          # ready | unavailable | disabled
-    detail: str = ""               # why it is unavailable or disabled
+    status: str = HEALTH_OPERATIONAL
+    detail: str = ""               # why it is not operational
     queries: int = 0
     results: int = 0
     failures: list = field(default_factory=list)   # {"query", "reason", "detail"}
@@ -86,7 +131,7 @@ class ProviderState:
 
     @property
     def usable(self) -> bool:
-        return self.status == "ready"
+        return self.status in USABLE_HEALTH
 
     def as_report(self) -> dict:
         return {
@@ -98,6 +143,15 @@ class ProviderState:
             "results": self.results,
             "failures": self.failures,
         }
+
+
+def _retry_after(headers: dict, default: float = 0.0) -> float:
+    """The server's Retry-After, in seconds, when it sent a usable one."""
+    value = str((headers or {}).get("Retry-After", "")).strip()
+    try:
+        return max(0.0, min(float(value), 120.0))
+    except ValueError:
+        return default
 
 
 def translate(query: str, operators: frozenset) -> tuple[str, list[str]]:
@@ -146,10 +200,18 @@ def looks_blocked(status_code: int, url: str, text: str) -> str:
 
 
 def host_matches(url: str, domain: str) -> bool:
-    """True when the URL's host is the domain or a subdomain of it."""
-    host = (urllib.parse.urlsplit(url).hostname or "").lower()
-    domain = domain.lower().strip(".")
-    return bool(host) and (host == domain or host.endswith("." + domain))
+    """True when the URL's host is the domain or a subdomain of it.
+
+    Both sides are normalised first - lowercase, trailing dot removed, IDN to
+    punycode - so EXAMPLE.com. and buecher.example match the domain a search
+    engine returns for them. The look-alikes stay rejected: evil-example.com
+    and example.com.attacker.org are different hosts.
+    """
+    host = netguard.normalize_host(urllib.parse.urlsplit(url).hostname or "")
+    scope = netguard.normalize_host(domain)
+    if not host or not scope:
+        return False
+    return host == scope or host.endswith("." + scope)
 
 
 class SearchProvider:
@@ -185,7 +247,7 @@ class SearchProvider:
         return self.state.usable
 
     def disable(self, reason: str) -> None:
-        self.state.status = "disabled"
+        self.state.status = HEALTH_DISABLED
         self.state.detail = reason
 
     def availability(self) -> str:
@@ -203,7 +265,7 @@ class SearchProvider:
     def check_available(self) -> bool:
         reason = self.availability()
         if reason:
-            self._mark("unavailable", reason)
+            self._mark(HEALTH_MISCONFIGURED, reason)
             return False
         return True
 
@@ -211,11 +273,24 @@ class SearchProvider:
                        fail_limit: int) -> None:
         self.state.queries += 1
         self.state.consecutive_failures += 1
-        self.state.failures.append(
-            {"query": query, "reason": reason, "detail": detail}
-        )
+        # Bounded: a long scan against a blocked provider would otherwise keep
+        # one full query string per dork in memory and in the report.
+        if len(self.state.failures) < 50:
+            self.state.failures.append(
+                {"query": query, "reason": reason, "detail": detail}
+            )
         if self.state.consecutive_failures >= fail_limit:
-            self._mark("disabled", f"{reason} ({self.state.consecutive_failures}x in a row): {detail}")
+            self._mark(HEALTH_DISABLED,
+                       f"{reason} ({self.state.consecutive_failures}x in a row): {detail}")
+            return
+        # One failure says what happened, not that the provider is finished:
+        # a 503 or a 429 is worth another dork, a challenge is not.
+        health = FAILURE_HEALTH.get(reason, HEALTH_UNAVAILABLE)
+        if health in (HEALTH_BLOCKED, HEALTH_MISCONFIGURED):
+            self._mark(health, detail)
+        elif self.state.status not in (HEALTH_BLOCKED, HEALTH_DISABLED,
+                                       HEALTH_MISCONFIGURED):
+            self._mark(health, detail)
 
     def record_success(self, query: str, count: int) -> None:
         self.state.queries += 1
@@ -239,17 +314,30 @@ class HttpProvider(SearchProvider):
             "Accept": "text/html,application/xhtml+xml",
         }
         request_headers.update(headers or {})
+        endpoint = url
+        if params:
+            endpoint = f"{url}?{urllib.parse.urlencode(params)}"
         try:
-            response = requests.get(url, params=params, headers=request_headers,
-                                    timeout=self.timeout, allow_redirects=True)
+            result = netguard.fetch(endpoint, timeout=self.timeout,
+                                    max_bytes=2_000_000, headers=request_headers)
+        except netguard.UnsafeURL as exc:
+            raise ProviderUnusable(f"refused by the egress policy: {exc}") from exc
         except Exception as exc:                              # noqa: BLE001
-            raise ProviderBlocked(f"network error: {exc}") from exc
-        reason = looks_blocked(response.status_code, response.url, response.text)
+            raise ProviderBlocked(f"network error: {exc}", reason="unavailable") from exc
+        reason = looks_blocked(result.status, result.url, result.text)
         if reason:
             raise ProviderBlocked(reason)
-        if response.status_code >= 400:
-            raise ProviderBlocked(f"HTTP {response.status_code}")
-        return response.text
+        if result.status == 429:
+            raise ProviderBlocked("HTTP 429 (rate limited)",
+                                  reason="rate-limited",
+                                  retry_after=_retry_after(result.headers))
+        if result.status in (401, 403):
+            raise ProviderBlocked(f"HTTP {result.status}", reason="blocked")
+        if result.status >= 500:
+            raise ProviderBlocked(f"HTTP {result.status}", reason="unavailable")
+        if result.status >= 400:
+            raise ProviderBlocked(f"HTTP {result.status}", reason="blocked")
+        return result.text
 
 
 class BingProvider(HttpProvider):
@@ -403,19 +491,27 @@ class GoogleCseProvider(HttpProvider):
     def _get_json(self, url: str, params: dict) -> dict:
         if requests is None:
             raise ProviderUnusable("requests is not installed (pip install -r requirements.txt)")
+        endpoint = f"{url}?{urllib.parse.urlencode(params)}"
         try:
-            response = requests.get(url, params=params, timeout=self.timeout,
-                                    headers={"User-Agent": f"LeakScope"})
+            result = netguard.fetch(endpoint, timeout=self.timeout,
+                                    max_bytes=4_000_000,
+                                    headers={"User-Agent": "LeakScope"})
+        except netguard.UnsafeURL as exc:
+            raise ProviderUnusable(f"refused by the egress policy: {exc}") from exc
         except Exception as exc:                              # noqa: BLE001
-            raise ProviderBlocked(f"network error: {exc}") from exc
-        if response.status_code == 429:
-            raise ProviderBlocked("HTTP 429 (quota or rate limit)")
-        if response.status_code in (401, 403):
-            raise ProviderBlocked(f"HTTP {response.status_code}: key rejected or quota exhausted")
-        if response.status_code >= 400:
-            raise ProviderBlocked(f"HTTP {response.status_code}")
+            raise ProviderBlocked(f"network error: {exc}", reason="unavailable") from exc
+        if result.status == 429:
+            raise ProviderBlocked("HTTP 429 (quota or rate limit)", reason="rate-limited",
+                                  retry_after=_retry_after(result.headers))
+        if result.status in (401, 403):
+            raise ProviderBlocked(f"HTTP {result.status}: key rejected or quota exhausted",
+                                  reason="blocked")
+        if result.status >= 500:
+            raise ProviderBlocked(f"HTTP {result.status}", reason="unavailable")
+        if result.status >= 400:
+            raise ProviderBlocked(f"HTTP {result.status}", reason="blocked")
         try:
-            return response.json()
+            return json.loads(result.body or b"{}")
         except ValueError as exc:
             raise ProviderUnusable(f"response was not JSON: {exc}") from exc
 
@@ -439,26 +535,36 @@ class BraveApiProvider(HttpProvider):
     def search(self, query: str, limit: int) -> list[SearchResult]:
         if requests is None:
             raise ProviderUnusable("requests is not installed (pip install -r requirements.txt)")
+        endpoint = ("https://api.search.brave.com/res/v1/web/search?"
+                    + urllib.parse.urlencode(
+                        {"q": query, "count": max(1, min(limit, 20))}))
         try:
-            response = requests.get(
-                "https://api.search.brave.com/res/v1/web/search",
-                params={"q": query, "count": max(1, min(limit, 20))},
+            result = netguard.fetch(
+                endpoint, timeout=self.timeout, max_bytes=4_000_000,
                 headers={
                     "Accept": "application/json",
                     "X-Subscription-Token": self.key,
                     "User-Agent": "LeakScope",
                 },
-                timeout=self.timeout,
             )
+        except netguard.UnsafeURL as exc:
+            raise ProviderUnusable(f"refused by the egress policy: {exc}") from exc
         except Exception as exc:                              # noqa: BLE001
-            raise ProviderBlocked(f"network error: {exc}") from exc
-        if response.status_code == 429:
-            raise ProviderBlocked("HTTP 429 (rate limit or plan quota)")
-        if response.status_code in (401, 403):
-            raise ProviderBlocked(f"HTTP {response.status_code}: key rejected")
-        if response.status_code >= 400:
-            raise ProviderBlocked(f"HTTP {response.status_code}")
-        payload = response.json()
+            raise ProviderBlocked(f"network error: {exc}", reason="unavailable") from exc
+        if result.status == 429:
+            raise ProviderBlocked("HTTP 429 (rate limit or plan quota)",
+                                  reason="rate-limited",
+                                  retry_after=_retry_after(result.headers))
+        if result.status in (401, 403):
+            raise ProviderBlocked(f"HTTP {result.status}: key rejected", reason="blocked")
+        if result.status >= 500:
+            raise ProviderBlocked(f"HTTP {result.status}", reason="unavailable")
+        if result.status >= 400:
+            raise ProviderBlocked(f"HTTP {result.status}", reason="blocked")
+        try:
+            payload = json.loads(result.body or b"{}")
+        except ValueError as exc:
+            raise ProviderUnusable(f"response was not JSON: {exc}") from exc
         items = (payload.get("web") or {}).get("results") or []
         return [SearchResult(item.get("url", ""), item.get("title", ""), self.name)
                 for item in items if item.get("url")][:limit]
@@ -480,8 +586,11 @@ class BrowserPool:
     """
 
     def __init__(self, playwright, names=None, headless: bool = True,
-                 user_agent: str = USER_AGENT):
+                 user_agent: str = USER_AGENT, guard=None):
         self.playwright = playwright
+        # Installed on every context this pool creates, so a page cannot make
+        # the browser fetch a host the egress policy would refuse.
+        self.guard = guard
         self.names = [n.strip().lower() for n in (names or ["chromium"]) if n.strip()]
         self.headless = headless
         self.user_agent = user_agent
@@ -502,6 +611,11 @@ class BrowserPool:
             viewport={"width": 1920, "height": 1080},
             locale="en-US",
         )
+        if self.guard is not None:
+            try:
+                self.guard(context)
+            except Exception as exc:                          # noqa: BLE001
+                logging.warning("Could not install the browser request guard: %s", exc)
         return browser, context
 
     def context(self):
@@ -769,8 +883,9 @@ class DorkOutcome:
     """What happened to one dork.
 
     status is "served" when a provider returned at least one result on the
-    target, "empty" when a trusted provider answered and had nothing, and
-    "failed" when every provider refused or returned results off the target.
+    target, "empty" when a trusted provider answered and had nothing, "failed"
+    when every provider refused or returned results off the target, and
+    "skipped" when the query budget ran out before the dork was sent.
     """
 
     query: str
@@ -787,6 +902,10 @@ class DorkOutcome:
     @property
     def answered(self) -> bool:
         return self.status in ("served", "empty")
+
+    @property
+    def skipped(self) -> bool:
+        return self.status == "skipped"
 
 
 class SearchLayer:
@@ -812,22 +931,39 @@ class SearchLayer:
         return max(0, self.max_queries - self.queries)
 
     def _ask(self, provider, query: str, limit: int):
-        """One provider query, paced, counted, and retried once after a browser rotation."""
+        """One provider query, paced, counted, and retried when the failure is transient.
+
+        A challenge moves to another browser once. A 429, a 5xx or a timeout is
+        retried once after a short backoff that honours Retry-After, because
+        those are the failures that pass.
+        """
         provider.pace()
         self.queries += 1
-        try:
-            return provider.search(query, limit)
-        except ProviderBlocked:
-            if provider.kind == "browser" and self.browser is not None and self.browser.rotate():
-                self.rotations += 1
-                logging.warning(
-                    "%s was challenged, rotating the browser to %s and retrying",
-                    provider.name, self.browser.current,
-                )
-                provider.pace()
-                self.queries += 1
+        transient_tries = 0
+        while True:
+            try:
                 return provider.search(query, limit)
-            raise
+            except ProviderBlocked as exc:
+                if (provider.kind == "browser" and self.browser is not None
+                        and exc.reason == "blocked" and self.browser.rotate()):
+                    self.rotations += 1
+                    logging.warning(
+                        "%s was challenged, rotating the browser to %s and retrying",
+                        provider.name, self.browser.current,
+                    )
+                    provider.pace()
+                    self.queries += 1
+                    continue
+                if exc.reason in ("unavailable", "rate-limited") and transient_tries < 1:
+                    wait = min(exc.retry_after or 2.0 * (transient_tries + 1), 10.0)
+                    logging.warning("%s is temporarily unavailable (%s), retrying in %.0fs",
+                                    provider.name, exc, wait)
+                    time.sleep(wait)
+                    provider.pace()
+                    self.queries += 1
+                    transient_tries += 1
+                    continue
+                raise
 
     # -- provider health ---------------------------------------------------
     def self_check(self) -> list[dict]:
@@ -841,21 +977,27 @@ class SearchLayer:
             try:
                 results = self._ask(provider, query, 10)
             except ProviderBlocked as exc:
-                provider.record_failure(query, "blocked", str(exc), self.fail_limit)
-                provider.disable(f"canary blocked: {exc}")
-                logging.warning("%s: canary blocked (%s)", provider.name, exc)
+                provider.record_failure(query, exc.reason, str(exc), self.fail_limit)
+                # Refused at the door: it will not serve a dork either.
+                provider.disable(f"canary refused: {exc}")
+                logging.warning("%s: canary refused (%s)", provider.name, exc)
                 report.append(provider.state.as_report())
                 continue
             except ProviderUnusable as exc:
-                provider.record_failure(query, "unusable", str(exc), self.fail_limit)
-                provider.disable(f"canary unusable: {exc}")
+                provider.record_failure(query, exc.reason, str(exc), self.fail_limit)
+                provider.state.detail = f"canary unusable: {exc}"
                 logging.warning("%s: canary unusable (%s)", provider.name, exc)
                 report.append(provider.state.as_report())
                 continue
             provider.record_success(query, len(results))
             if not results:
-                provider.disable("canary returned no results, so its operator support cannot be verified")
-                logging.warning("%s: canary returned nothing, skipping it", provider.name)
+                # One empty answer is not proof of anything: the canary domain
+                # may simply have nothing indexed. The provider stays in the
+                # rotation, marked as inconclusive.
+                provider._mark(HEALTH_INCONCLUSIVE,
+                               "canary returned no results, so its operator support is unverified")
+                logging.warning("%s: canary returned nothing, keeping it as inconclusive",
+                                provider.name)
             else:
                 honoured = [r for r in results if host_matches(r.url, self.canary_domain)]
                 if not honoured:
@@ -867,6 +1009,7 @@ class SearchLayer:
                         "%s: ignoring operators, disabled for this scan", provider.name
                     )
                 else:
+                    provider._mark(HEALTH_CONFIRMED, "")
                     logging.info("%s: canary ok (%d/%d results in scope)",
                                  provider.name, len(honoured), len(results))
             report.append(provider.state.as_report())
@@ -890,6 +1033,9 @@ class SearchLayer:
             self.self_check()
         outcome = DorkOutcome(query=query)
         if self.max_queries and self.queries >= self.max_queries:
+            # Skipped, not failed: the provider was never asked. Counting it as
+            # a failure made a budget-capped scan look like a broken one.
+            outcome.status = "skipped"
             outcome.tried.append({"provider": "-", "status": "budget",
                                   "detail": f"query budget of {self.max_queries} is spent"})
             logging.warning("Query budget of %d is spent, no more dorks will be sent",
@@ -904,15 +1050,15 @@ class SearchLayer:
             try:
                 results = self._ask(provider, local_query, limit)
             except ProviderBlocked as exc:
-                provider.record_failure(local_query, "blocked", str(exc), self.fail_limit)
-                outcome.tried.append({"provider": provider.name, "status": "blocked",
+                provider.record_failure(local_query, exc.reason, str(exc), self.fail_limit)
+                outcome.tried.append({"provider": provider.name, "status": exc.reason,
                                       "detail": str(exc)})
                 logging.warning("%s blocked this dork (%s), trying the next provider",
                                 provider.name, exc)
                 continue
             except ProviderUnusable as exc:
-                provider.record_failure(local_query, "unusable", str(exc), self.fail_limit)
-                outcome.tried.append({"provider": provider.name, "status": "unusable",
+                provider.record_failure(local_query, exc.reason, str(exc), self.fail_limit)
+                outcome.tried.append({"provider": provider.name, "status": exc.reason,
                                       "detail": str(exc)})
                 logging.warning("%s could not be used (%s), trying the next provider",
                                 provider.name, exc)
@@ -956,9 +1102,3 @@ class SearchLayer:
     def report(self) -> list[dict]:
         return [p.state.as_report() for p in self.providers]
 
-    def summary_line(self) -> str:
-        parts = []
-        for provider in self.providers:
-            mark = {"ready": "ok", "disabled": "failed", "unavailable": "off"}[provider.state.status]
-            parts.append(f"{provider.name}={mark}")
-        return " ".join(parts)
