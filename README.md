@@ -2,11 +2,11 @@
 
 Passive OSINT scanner for leaked secrets.
 
-You give it a domain. It runs a fixed set of Google dorks against that domain, opens the pages a search engine already indexed, and flags exposed private keys, AWS keys, database URLs with credentials, passwords and Firebase keys. The result is a JSON report you can read, diff or attach to a disclosure.
+You give it a domain. It runs a library of search dorks against that domain through several search providers, opens the pages a search engine already indexed, and flags exposed private keys, AWS keys, database URLs with credentials, passwords and Firebase keys. The result is a JSON record and a readable report you can hand to a client.
 
 It only reads public search results. It does not exploit anything, brute force, log in, crawl a site, or bypass authentication.
 
-**Version 2.0**
+**Version 2.1**
 
 ---
 
@@ -20,7 +20,7 @@ python3 -m playwright install chromium
 python3 recon-leaks.py example.com
 ```
 
-That prints the findings and writes `leakscope-example.com-<UTC timestamp>.json` in the current folder.
+That prints the findings and writes `leakscope-example.com-<UTC timestamp>.json` plus the same report as `.md`.
 
 ### بداية سريعة بالعربي
 
@@ -32,113 +32,136 @@ python3 -m playwright install chromium
 python3 recon-leaks.py example.com
 ```
 
-- الأداة بتشغل بحث Google على الدومين اللي بتديه لها، وتفتح الصفحات اللي جوجل عمل لها فهرسة، وتدور فيها على 5 أنواع من الأسرار: مفتاح خاص، AWS key، رابط قاعدة بيانات فيه باسورد، باسورد، Firebase key.
-- النتيجة بتتحفظ في ملف JSON اسمه `leakscope-<الدومين>-<التاريخ>.json`.
-- الأداة passive بس: مش بتستغل ثغرات ولا بتعمل brute force ولا بتسجل دخول.
-- لو جوجل رفض كل البحث (captcha)، الأداة بتقول `SCAN INCOMPLETE` وتخرج بكود 3، مش بتقول "مفيش تسريبات".
+- الأداة بتشغل مكتبة دوركات على الدومين اللي بتديه لها، عن طريق أكتر من محرك بحث، وتفتح الصفحات اللي المحرك عمل لها فهرسة، وتدور فيها على 5 أنواع من الأسرار: مفتاح خاص، AWS key، رابط قاعدة بيانات فيه باسورد، باسورد، Firebase key.
+- لو محرك رفض البحث (captcha)، الأداة بتنقل لمحرك تاني تلقائيًا. `SCAN INCOMPLETE` مش بتظهر غير لما كل المحركات ترفض.
+- النتيجة بتتحفظ في ملف JSON وملف Markdown مقروء.
+- الأداة passive بس: مش بتستغل ثغرات ولا بتعمل brute force ولا بتسجل دخول، ومفيش فيها أي حل كابتشا.
 - خيار `--redact` بيخفي قيم الأسرار من التقرير والشاشة.
+
+---
+
+## How a scan runs
+
+1. **Pick the dorks.** The library has 108 dorks in 9 categories, plus 56 GitHub code-search patterns. `--list-dorks` prints them. `--category env-config` runs one category; the default runs all of them.
+2. **Check the providers.** Every provider answers one canary query (`site:example.com`) before the scan trusts it with a dork. A provider that is challenged, returns nothing, or returns results off that site is disabled for the run, with the reason recorded.
+3. **Run each dork.** The providers are tried in order. A captcha, a consent wall, a 403 or a 429 moves to the next provider. A provider that answers with results but none on the target domain is treated as broken, not empty, because that is what silently ignoring `site:` looks like.
+4. **Read the pages.** In-scope result links are opened once each (deduplicated across dorks and providers), up to `--max-pages` per dork, skipping images, video, PDFs, archives and fonts, and pages over 2 MB.
+5. **Filter.** Each match must pass its rule's gate, a structural check for that secret type, the placeholder and known-example lists, and a documentation-context check.
+6. **Write the reports.** A JSON record for machines, a Markdown report for people.
+
+Each provider is paced: 1s between API calls, 2s between plain-HTTP queries, 4s between browser queries. Each dork is separated by a random pause (`--min-delay` / `--max-delay`).
 
 ---
 
 ## What it checks for
 
-| Rule | Risk | What it matches | Gate |
-|------|------|-----------------|------|
-| Private Key | CRITICAL | `-----BEGIN ... PRIVATE KEY-----` blocks (RSA, OPENSSH, EC, DSA, PGP) | entropy ≥ 4.0 over 64+ chars |
-| Database URL | CRITICAL | `mysql://`, `postgres://`, `postgresql://`, `mongodb://`, `mongodb+srv://`, `redis://` URLs that carry `user:password@` | shape + placeholder filter |
-| AWS Access Key | HIGH | `AKIA` followed by 16 uppercase letters/digits | entropy ≥ 3.5 |
-| Firebase API Key | HIGH | `AIza` followed by 35 characters | entropy ≥ 3.5 |
-| Generic Password | MEDIUM | `password=`, `passwd:`, `pwd =` with an optional quote, 6+ characters | shape + placeholder filter |
+| Rule | Risk | What it matches | Gate | Structural check |
+|------|------|-----------------|------|------------------|
+| Private Key | CRITICAL | `-----BEGIN ... PRIVATE KEY-----` blocks | entropy ≥ 4.0 | body is 64+ chars of base64 material |
+| Database URL | CRITICAL | `mysql://`, `postgres://`, `mongodb://`, `redis://` with `user:password@` | shape | the URL parses and carries both parts |
+| AWS Access Key | HIGH | `AKIA` + 16 uppercase letters/digits | entropy ≥ 3.5 | exactly 20 chars in that shape |
+| Firebase API Key | HIGH | `AIza` + 35 characters | entropy ≥ 3.5 | exactly 39 chars in that shape |
+| Generic Password | MEDIUM | `password=`, `passwd:`, `pwd =` with 6+ characters | shape | not digits only, not a URL, not a variable |
 
-Each rule has its own gate, because one test cannot fit both random key material and chosen strings. Keys are tested for entropy (a low-entropy "key" is a placeholder). Passwords and URLs are tested for shape, since a real password can be low entropy.
+Each finding also carries a **confidence** level: HIGH for a value that matches its type exactly on a normal page, MEDIUM for a shape-only password match, LOW when the page reads like documentation or the value is short.
 
-A placeholder filter runs on every match and drops `example`, `changeme`, `your_`, `dummy`, `xxx`, `${VAR}`, `{{ var }}`, `%s` and similar template text, so documentation pages do not produce findings.
+### What it does not report
 
-## What a scan does
-
-1. Runs six Google dorks against the target domain:
-   - `site:{domain} filetype:env "DB_PASSWORD"`
-   - `site:{domain} "BEGIN RSA PRIVATE KEY"`
-   - `site:{domain} inurl:.git/config`
-   - `site:{domain} intitle:"index of" "backup"`
-   - `site:{domain} filetype:sql "dump"`
-   - `site:{domain} "google_api_key"`
-2. Collects the result links whose URL contains the target domain. Google's `/url?q=` redirect links are unwrapped.
-3. Opens each link in headless Chromium (up to `--max-pages` per dork, default 25), skips images, video, PDFs, archives and fonts, and skips pages over 2 MB.
-4. Runs the five rules over the page HTML. HTML entities are unescaped first, so `&amp;` inside a password does not cut the value.
-5. Prints findings in colour and writes the JSON report.
-
-Duplicate URLs are skipped within a scan. Each dork is separated by a random 5–10 second pause (`--min-delay` / `--max-delay`).
+- **Known example values.** `AKIAIOSFODNN7EXAMPLE`, Google's own `AIzaSy...` docs key, `changeme`, `test123`, `your_key_here`, `redacted`, `sample`.
+- **Values that cannot be the secret.** An AKIA prefix with the wrong length, a private key without its END block, a connection string without credentials, a password that is only digits.
+- **Values inside an explanation.** A sentence that says "for example, a config might contain password = ..." is documentation, not a leak.
+- **The same secret twice.** The same value found on two pages, or through two providers, is reported once, from the first page that carried it.
 
 ---
 
-## Requirements
+## Search providers
 
-- Python 3.9 or newer
-- Chromium, installed through Playwright
-- Internet access
+Ten providers behind one interface. `--providers` sets the order; the default is the order below.
 
-## Install
+| Provider | Kind | Needs | Notes |
+|---|---|---|---|
+| `google-cse` | API | `GOOGLE_CSE_KEY` + `GOOGLE_CSE_CX` | Google Programmable Search. The sanctioned way to get Google results in a program; no captcha, published quota. |
+| `brave-api` | API | `BRAVE_API_KEY` | Brave's official API, independent index. |
+| `startpage` | browser | nothing | Google-quality results through Startpage. |
+| `brave` | browser | nothing | Brave's own site. |
+| `bing` | HTML | nothing | Bing. Silently degrades on datacenter IPs, which the canary catches. |
+| `duckduckgo` | HTML | nothing | DuckDuckGo's HTML endpoint. |
+| `mojeek` | HTML | nothing | Mojeek's own independent index. |
+| `searxng` | HTML | `--searx-url` | Any SearXNG instance you run or trust. |
+| `yandex` | browser | nothing | Yandex. Challenges datacenter IPs hard. |
+| `google` | browser | nothing | Google directly. Tried last, because it challenges automated queries hardest. |
 
-```bash
-git clone https://github.com/Kareem-jaafar/leak-scope-tool-.git
-cd leak-scope-tool-
-
-# optional but recommended: a virtual environment
-python3 -m venv .venv
-source .venv/bin/activate        # Windows: .venv\Scripts\activate
-
-python3 -m pip install -r requirements.txt
-python3 -m playwright install chromium
-```
-
-On a fresh Linux box Chromium may need system libraries:
+API keys are read from the environment only, never from the source file:
 
 ```bash
-python3 -m playwright install-deps chromium    # needs sudo
+export GOOGLE_CSE_KEY=...      # console.cloud.google.com, Custom Search API
+export GOOGLE_CSE_CX=...       # the search engine id from programmablesearchengine.google.com
+export BRAVE_API_KEY=...       # api.search.brave.com
 ```
 
-If you prefer pipx for Playwright, install the browser the same way: `playwright install chromium`.
+With a key set, that provider runs first: it has no challenge and a published quota, which is the only configuration that survives a long dork library.
 
-## Usage
+`--no-api` keeps the keys in the environment but skips them for one run.
+
+### Browsers are a separate axis
+
+A browser is not a search engine. It is the client that talks to one. `--browser` takes a comma separated list of Playwright engines and rotates to the next one when the current browser is challenged:
 
 ```bash
-# basic scan
-python3 recon-leaks.py example.com
-
-# mask the secret values in the terminal and in the report
-python3 recon-leaks.py example.com --redact
-
-# choose the report path
-python3 recon-leaks.py example.com -o reports/example-2026-12.json
-
-# fewer pages per dork, shorter pauses
-python3 recon-leaks.py example.com --max-pages 10 --min-delay 3 --max-delay 6
-
-# watch the browser work (needs a display)
-python3 recon-leaks.py example.com --headful
-
-# optional: also search GitHub code (see below)
-GITHUB_TOKEN=ghp_xxx python3 recon-leaks.py example.com
+python3 recon-leaks.py example.com --browser chromium,firefox,webkit
 ```
 
-Run without a target and the tool asks for one interactively.
+Install the ones you intend to use:
 
-### Options
+```bash
+python3 -m playwright install chromium firefox webkit
+```
+
+A site that challenges chromium often does not challenge firefox. The rotation is recorded in the report (`browser_rotations`), and a browser that fails to start is skipped with its reason.
+
+---
+
+## Options
 
 | Option | Default | Meaning |
 |--------|---------|---------|
 | `target` | asked if missing | Domain to scan. `https://` and a trailing `/` are stripped. |
-| `-o`, `--output` | `leakscope-<target>-<UTC>.json` | Report path. |
-| `--timeout` | `25` | Per page timeout in seconds. |
+| `-o`, `--output` | `leakscope-<target>-<UTC>.json` | Report path. The Markdown report uses the same name with `.md`. |
+| `--format` | `both` | `json`, `markdown` or `both`. |
+| `--category` | all | Dork category to run, repeatable: `env-config`, `keys-certs`, `backups-dumps`, `git-svn`, `admin-panels`, `directory-listings`, `logs`, `cloud-credentials`, `ci-docker-k8s`. |
+| `--list-dorks` | | Print the categories and their dork counts, then exit. |
+| `--providers` | see above | Comma separated provider order, tried left to right. |
+| `--no-api` | off | Skip the API-key providers for one run. |
+| `--searx-url` | `$LEAKSCOPE_SEARX_URL` | SearXNG instance to use. |
+| `--browser` | `chromium` | Browser engines in order, rotated when one is challenged. |
+| `--canary-domain` | `example.com` | Domain used to check that a provider honours `site:`. |
+| `--providers-per-dork` | `3` | How many providers may be tried for one dork. |
+| `--provider-fail-limit` | `2` | Disable a provider after this many failures in a row. |
+| `--max-queries` | `0` | Stop sending queries after this many. `0` means no limit. |
+| `--timeout` | `25` | Per page and per query timeout in seconds. |
 | `--max-pages` | `25` | Pages analysed per dork. |
 | `--min-delay` / `--max-delay` | `5` / `10` | Pause in seconds between dorks. |
-| `--redact` | off | Mask secret values in the report and terminal. |
+| `--redact` | off | Mask secret values in the reports and the terminal. |
 | `--no-github` | off | Skip the GitHub engine even when `GITHUB_TOKEN` is set. |
 | `--headful` | off | Show the browser window. |
 | `--verbose` | off | Debug logging. |
 | `--version` | | Print the version and exit. |
-| `-h`, `--help` | | Print help and exit. |
+
+### The query budget
+
+Before it sends anything, the tool prints what the scan will cost:
+
+```
+SCAN BUDGET
+  categories      : env-config
+  dorks           : 12
+  providers       : 10 (google-cse, brave-api, startpage, ...)
+  canary queries  : 10
+  worst case      : 46 queries, capped at 40
+  pacing          : free providers wait 2-4s per query, so expect at least 0 min of waiting on the search step alone
+```
+
+A dork can cost up to `--providers-per-dork` queries plus one canary per provider. That is the number to read before starting a 108-dork run on free providers.
 
 ### Exit codes
 
@@ -147,124 +170,140 @@ Run without a target and the tool asks for one interactively.
 | `0` | Scan finished, no findings. |
 | `1` | Scan finished, findings found. |
 | `2` | Bad usage or bad configuration. |
-| `3` | Runtime failure: browser missing, no network, unhandled error, or **SCAN INCOMPLETE**. |
+| `3` | Runtime failure, or **SCAN INCOMPLETE**: no provider answered a single dork. |
 
 `3` matters in scripts. It means "this scan did not cover what it was supposed to", so do not read it as clean.
 
 ---
 
-## The report
+## The reports
+
+`report.json` is the record. `report.md` is the same data shaped for a person:
+
+1. **Executive summary**: counts per severity and one line saying what matters most.
+2. **Findings, most serious first**: type, severity, confidence, URL, masked value, context, why it matters, and the concrete fix.
+3. **Appendix**: every finding in one table.
+4. **Scan metadata**: providers used, why each other provider was skipped, dorks run, pages analysed, queries sent, browser.
 
 ```json
 {
     "tool": "LeakScope",
-    "version": "2.0",
+    "version": "2.1",
     "scan": {
         "target": "example.com",
-        "started_at": "2026-12-26T17:02:11+00:00",
-        "finished_at": "2026-12-26T17:04:38+00:00",
-        "duration_seconds": 147.2,
-        "google_dorks": 6,
-        "github_engine": false,
+        "dorks": 12,
+        "dorks_served": 11,
+        "dorks_empty": 10,
+        "dorks_failed": 1,
         "pages_analyzed": 34,
-        "blocked_dorks": 0,
-        "errors": 0,
+        "blocked_queries": 3,
         "findings": 1,
-        "counts_by_risk": {"CRITICAL": 1},
-        "values_redacted": false
+        "counts_by_risk": {"CRITICAL": 1}
     },
-    "rules": [
-        {"name": "Private Key", "risk": "CRITICAL", "gate": "entropy"}
-    ],
+    "search": {
+        "canary_domain": "example.com",
+        "queries_sent": 18,
+        "browser_rotations": 1,
+        "browser": "firefox of chromium, firefox",
+        "dorks_served_by": {"startpage": 11},
+        "providers": [
+            {"provider": "google", "kind": "browser", "status": "disabled",
+             "detail": "canary blocked: redirected to a captcha page", "queries": 1, "results": 0}
+        ]
+    },
     "findings": [
         {
             "url": "https://example.com/old/config.html",
             "type": "Database URL",
             "risk": "CRITICAL",
-            "source": "Google Source Analysis",
+            "confidence": "HIGH",
+            "source": "startpage Source Analysis",
             "value": "deploy:S3cr3t-Pg!2024",
-            "context": "...db_uri = <<VALUE>>@db.staging.example.net:5432/app..."
+            "context": "...db_uri = <<VALUE>>@db.staging.example.net:5432/app...",
+            "fingerprint": "9f2c1a77b0e34d51"
         }
     ]
 }
 ```
 
-Every finding carries the matched `value` and 80 characters of `context` on each side, with the secret itself replaced by `<<VALUE>>` inside the context. That is enough to check a finding without copying the secret around.
-
-`scan` is the audit trail: how many pages were actually read, how many dorks Google refused, how many errors occurred. A report with `pages_analyzed: 0` proves nothing about the target.
-
-**The report contains real secrets unless you pass `--redact`.** Treat it like a credential file: keep it off shared drives and out of git.
+**The JSON report contains real secrets unless you pass `--redact`.** Treat it like a credential file: keep it off shared drives and out of git.
 
 ---
 
 ## Optional: GitHub code search
 
-If `GITHUB_TOKEN` is set in the environment, LeakScope also queries the GitHub code search API for the target domain next to `DB_PASSWORD`, `DATABASE_URL`, `AWS_SECRET_ACCESS_KEY`, `api_key` and `BEGIN RSA PRIVATE KEY`, and adds the hits as `GitHub Code Leak` findings.
+If `GITHUB_TOKEN` is set, LeakScope also queries the GitHub code search API for the target domain next to 56 secret patterns (AWS, GCP, Azure, Stripe, Slack, SendGrid, Twilio, private keys, JDBC, Firebase, Heroku, npm and more), and adds the hits as `GitHub Code Leak` findings.
 
 ```bash
 export GITHUB_TOKEN=ghp_your_token_here
 python3 recon-leaks.py example.com
 ```
 
-- The token needs access to the code search API. Without a token the engine is skipped with one log line, and the scan runs normally.
+- The token needs access to the code search API. Without a token the engine is skipped with one log line.
 - A `401` or `403` stops the engine with a clear message instead of retrying, because neither gets better by waiting.
 - Use `--no-github` to keep the token in the environment but skip this engine for one run.
-- Never put a token in the source file. It is read from the environment only.
 
-## When Google refuses the scan
+## When a provider refuses
 
-Google sometimes answers a datacenter IP with a consent page or a captcha. LeakScope counts those dorks as blocked. If every dork was blocked and no page was read, it prints:
+Free search engines challenge automated clients. LeakScope counts a challenge as a provider failure, not as a clean result, and moves to the next provider. Nothing is solved, bypassed or retried against the challenge.
+
+If every provider and every configured API key fails, the scan prints:
 
 ```
-SCAN INCOMPLETE: 0 pages were read, Google refused every dork
+SCAN INCOMPLETE: no search provider could run a dork
 ```
 
-and exits with code `3`. That is not a clean target; it is a scan that did not happen. Rerun later, from another network, or with `--headful` to see what Google is showing.
+and exits `3`, with the per-provider reason above it and in the report. That is not a clean target; it is a scan that did not happen. Rerun later, from another network, with a different `--browser`, or with an API key set.
 
 ---
 
 ## Tests
 
-`test_rules.py` checks the rule engine offline: no browser, no network, no Google.
+Three suites, all offline: no browser, no network, no search engine.
 
 ```bash
-python3 test_rules.py
+python3 test_rules.py            # the five rules, the placeholder filter, redaction
+python3 test_search.py           # failover, canary, browser rotation, pacing, budget, exit codes
+python3 test_false_positives.py  # known examples, structural checks, docs context, dedup, report shape
 ```
 
-It feeds two local pages into the scanner and checks the result:
+`test_rules.py` feeds two local pages into the scanner: `fixture.html` with one example of each secret type, and `clean.html` full of placeholders, which must produce zero findings.
 
-- `fixture.html` contains one example of each of the five secret types. All five must be detected.
-- `clean.html` is a documentation page full of placeholders (`AKIAIOSFODNN7EXAMPLE`, `password = "changeme"`, `postgres://localhost:5432/app`). It must produce zero findings.
+`test_search.py` uses fake providers to drive the paths that are hard to reproduce on demand: a captcha, an empty answer, a provider that ignores `site:`, a browser that has to rotate, a spent query budget.
 
-14 checks in total. Exit code `0` means all passed, `1` means something failed.
+`test_false_positives.py` proves each filter fires: AWS's own example key, a short AKIA value, an incomplete private key, a credential-less connection string, a value inside an explaining sentence, the same secret on two pages, and the shape of the generated report.
 
 ## Files
 
 | File | Purpose |
 |------|---------|
-| `recon-leaks.py` | The scanner. |
+| `recon-leaks.py` | The scanner: rules, page analysis, scan phase, CLI. |
+| `search_layer.py` | Providers, the canary, failover, pacing, browser rotation. |
+| `dorks.py` | The dork library and the GitHub patterns. |
+| `report.py` | The readable report. |
 | `requirements.txt` | `playwright`, `requests`. |
-| `test_rules.py` | Offline tests for the rule engine. |
-| `fixture.html` | Test page with one example of each secret type. |
-| `clean.html` | Test page of placeholders that must not match. |
+| `test_rules.py`, `test_search.py`, `test_false_positives.py` | The offline tests. |
+| `demo_failover.py` | A deterministic failover run: Google blocked, a local index serving, findings found. |
 
-Each run also writes `leakscope.log` (log of the scan) next to the report.
+Each run also writes `leakscope.log` next to the report.
 
 ## Troubleshooting
 
-**`playwright is not installed`** — run `python3 -m pip install -r requirements.txt` then `python3 -m playwright install chromium`. Both steps are needed; the first installs the library, the second the browser.
+**`playwright is not installed`** — `python3 -m pip install -r requirements.txt` then `python3 -m playwright install chromium`.
 
 **Chromium fails to start on Linux** — `python3 -m playwright install-deps chromium`.
 
-**Scan finishes with zero findings in two seconds** — check `pages_analyzed` in the report. If it is `0`, Google blocked the dorks or the target has nothing indexed. Nothing was verified.
+**Every provider is disabled in the report** — read the reasons in the report. Usually a datacenter IP: set an API key, or run from a normal connection. `SCAN INCOMPLETE` means the scan did not happen, not that the target is clean.
 
-**`requests is not installed, skipping GitHub engine`** — `python3 -m pip install -r requirements.txt`, or unset `GITHUB_TOKEN`.
+**A provider is disabled for ignoring `site:`** — that is the canary working. Some engines serve degraded results to clients they suspect; their answers would have looked like a clean scan.
+
+**The scan is slow** — read the budget block. 108 dorks at 4s per browser query is minutes of waiting by design; run one category, or set an API key.
 
 **Report name looks odd** — the filename is built from a sanitised target plus a UTC timestamp. Use `-o` to name it yourself.
 
 ## Scope and responsible use
 
-LeakScope is for passive assessment of domains you own or are authorised to assess: your own assets, a client engagement with written scope, or a bug bounty program whose rules allow it. Google may rate-limit or block automated queries; keep the pauses at their defaults and do not run scans in a loop against the same domain.
+LeakScope is for passive assessment of domains you own or are authorised to assess: your own assets, a client engagement with written scope, or a bug bounty program whose rules allow it. Search engines rate-limit or block automated queries; keep the pacing at its defaults and do not run scans in a loop against the same domain.
 
 Findings can contain live credentials. Do not use them, do not share them, and report them to the asset owner through their security contact or the program's disclosure channel.
 

@@ -1,0 +1,204 @@
+#!/usr/bin/env python3
+"""Report writing for LeakScope.
+
+The JSON report stays the machine-readable record. This module turns the same
+findings into a report a person can hand to a client: what matters first, then
+each finding with why it matters and how to fix it, then the appendix and the
+scan metadata.
+"""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+
+SEVERITY_ORDER = ("CRITICAL", "HIGH", "MEDIUM", "LOW")
+CONFIDENCE_ORDER = ("HIGH", "MEDIUM", "LOW")
+
+# What each finding type means and how to fix it. Written for the person who
+# receives the report, not for the scanner.
+GUIDANCE = {
+    "Private Key": (
+        "A private key in a page that search engines indexed means the key has "
+        "left the server it belongs to. Anyone who finds it can impersonate the "
+        "service it authenticates.",
+        "Treat the key as compromised: rotate it, replace it everywhere it is "
+        "used, and remove it from the indexed page. Serve keys from a secret "
+        "manager, never from the web root.",
+    ),
+    "AWS Access Key": (
+        "An AWS access key id in public HTML usually comes with its secret in "
+        "the same file. With both, an attacker can use the account's permissions "
+        "and bill it.",
+        "Deactivate the key in IAM, issue a new one for the application, and "
+        "review CloudTrail for use you did not make. Add a secret scanner to CI "
+        "so it cannot be committed again.",
+    ),
+    "Database URL": (
+        "A connection string with a username and password in it is a working "
+        "credential for the database, not a hint. If the host is reachable, the "
+        "database is exposed.",
+        "Rotate the database password, confirm the host is not reachable from "
+        "the internet, and move the connection string into an environment "
+        "variable that is never served.",
+    ),
+    "Generic Password": (
+        "A password in a page that search engines indexed should be assumed "
+        "known. What it opens depends on where it is used.",
+        "Change the password, remove the file from the web root, and check "
+        "whether the same password is reused on other accounts.",
+    ),
+    "Firebase API Key": (
+        "A Firebase API key identifies the project. On its own it is not a "
+        "breach, but with loose security rules it allows reading or writing "
+        "project data.",
+        "Restrict the key to the domains that need it in the Google Cloud "
+        "console, and review the Firestore and Storage rules for open access.",
+    ),
+    "GitHub Code Leak": (
+        "The target domain appears in public code next to a secret marker. The "
+        "repository may be a client integration or a leak of the target's own "
+        "configuration.",
+        "Confirm whether the repository belongs to the target, tell the owner, "
+        "and rotate the credential if it is real.",
+    ),
+}
+
+
+def severity_counts(findings) -> dict:
+    counts = {level: 0 for level in SEVERITY_ORDER}
+    for finding in findings:
+        counts[finding.get("risk", "LOW")] = counts.get(finding.get("risk", "LOW"), 0) + 1
+    return {level: count for level, count in counts.items() if count}
+
+
+def rank(findings):
+    """Worst first, then the most confident, then the shortest URL for stability."""
+    def key(finding):
+        severity = SEVERITY_ORDER.index(finding.get("risk", "LOW"))
+        confidence = CONFIDENCE_ORDER.index(finding.get("confidence", "LOW"))
+        return (severity, confidence, finding.get("url", ""))
+    return sorted(findings, key=key)
+
+
+def headline(findings) -> str:
+    """One sentence that names every count the table below it shows.
+
+    The sentence and the table are read together, so they must never disagree:
+    the sentence is built from the same counts, severity by severity.
+    """
+    counts = severity_counts(findings)
+    if not counts:
+        return "No exposed secrets were found in the pages that were read."
+    total = sum(counts.values())
+    parts = [f"{counts[level]} {level.lower()}" for level in SEVERITY_ORDER if counts.get(level)]
+    if len(parts) == 1:
+        listing = parts[0]
+    else:
+        listing = ", ".join(parts[:-1]) + " and " + parts[-1]
+    sentence = f"{listing} finding{'s' if total != 1 else ''}"
+    if counts.get("CRITICAL"):
+        return sentence[0].upper() + sentence[1:] + "; rotate the critical ones today."
+    if counts.get("HIGH"):
+        return sentence[0].upper() + sentence[1:] + "; review and rotate the high ones."
+    return sentence[0].upper() + sentence[1:] + "; lower severity, still worth fixing."
+
+
+def finding_block(index: int, finding: dict) -> list[str]:
+    why, fix = GUIDANCE.get(finding.get("type", ""), ("", ""))
+    lines = [
+        f"### {index}. {finding.get('type', 'Finding')} - {finding.get('risk', 'LOW')} "
+        f"(confidence {finding.get('confidence', 'LOW')})",
+        "",
+        f"- **URL:** {finding.get('url', '')}",
+        f"- **Value (masked):** `{finding.get('value', '')}`",
+        f"- **Found via:** {finding.get('source', '')}",
+    ]
+    if finding.get("context"):
+        lines.append(f"- **Context:** `{finding.get('context', '')}`")
+    if why:
+        lines += ["", f"**Why it matters.** {why}"]
+    if fix:
+        lines += ["", f"**Fix.** {fix}"]
+    lines.append("")
+    return lines
+
+
+def markdown_report(report: dict) -> str:
+    scan = report.get("scan", {})
+    search = report.get("search", {})
+    findings = rank(report.get("findings", []))
+    counts = severity_counts(findings)
+    lines = [
+        f"# LeakScope report - {scan.get('target', '')}",
+        "",
+        f"Generated {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')} by "
+        f"{report.get('tool', 'LeakScope')} {report.get('version', '')}.",
+        "",
+        "## Executive summary",
+        "",
+        f"**{headline(findings)}**",
+        "",
+    ]
+    if counts:
+        lines.append("| Severity | Findings |")
+        lines.append("|---|---|")
+        for level in SEVERITY_ORDER:
+            if counts.get(level):
+                lines.append(f"| {level} | {counts[level]} |")
+        lines.append("")
+    lines += [
+        f"- Pages analysed: **{scan.get('pages_analyzed', 0)}** across "
+        f"{scan.get('dorks_served', 0)} of {scan.get('dorks', 0)} dorks answered.",
+        f"- Providers that served results: "
+        f"{', '.join(f'{k} ({v})' for k, v in (search.get('dorks_served_by') or {}).items()) or 'none'}.",
+        ("- Secret values are masked in both this report and the JSON record."
+         if scan.get("values_redacted") else
+         "- Secret values are shown in full in this report and in the JSON record. "
+         "Treat both as credential files."),
+        "",
+    ]
+
+    if findings:
+        lines += ["## Findings, most serious first", ""]
+        for index, finding in enumerate(findings, 1):
+            lines += finding_block(index, finding)
+
+    lines += ["## Appendix: every finding", "", "| # | Severity | Confidence | Type | URL |",
+              "|---|---|---|---|---|"]
+    for index, finding in enumerate(findings, 1):
+        lines.append(
+            f"| {index} | {finding.get('risk', '')} | {finding.get('confidence', '')} | "
+            f"{finding.get('type', '')} | {finding.get('url', '')} |"
+        )
+    lines.append("")
+
+    lines += ["## Scan metadata", ""]
+    lines += [
+        f"- Started: {scan.get('started_at', '')}",
+        f"- Finished: {scan.get('finished_at', '')} ({scan.get('duration_seconds', 0)}s)",
+        f"- Categories: {', '.join(scan.get('categories', [])) or 'all'}",
+        f"- Dorks: {scan.get('dorks', 0)} total, {scan.get('dorks_served', 0)} answered, "
+        f"{scan.get('dorks_empty', 0)} answered empty, {scan.get('dorks_failed', 0)} failed",
+        f"- Queries sent: {search.get('queries_sent', 0)}",
+        f"- Browser: {search.get('browser', '')}",
+        "",
+        "| Provider | Kind | Status | Queries | Results | Reason |",
+        "|---|---|---|---|---|---|",
+    ]
+    for entry in search.get("providers", []):
+        reason = (entry.get("detail") or "ok").replace("|", "/")[:120]
+        lines.append(
+            f"| {entry.get('provider', '')} | {entry.get('kind', '')} | "
+            f"{entry.get('status', '')} | {entry.get('queries', 0)} | "
+            f"{entry.get('results', 0)} | {reason} |"
+        )
+    lines.append("")
+    lines += [
+        "---",
+        "",
+        "LeakScope reads only what a search engine already indexed. It does not "
+        "exploit, brute force or bypass authentication. Findings can contain live "
+        "credentials: do not use them, and report them to the asset owner through "
+        "their security contact.",
+        "",
+    ]
+    return "\n".join(lines)

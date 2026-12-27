@@ -13,11 +13,12 @@ Exit codes:
     0  scan finished, no findings
     1  scan finished, findings found
     2  bad usage or bad configuration
-    3  runtime failure (browser missing, no network, unhandled error)
+    3  runtime failure, or SCAN INCOMPLETE: every search provider failed
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 import html
 import json
 import logging
@@ -30,6 +31,19 @@ import time
 import urllib.parse
 from datetime import datetime, timezone
 
+from dorks import CATEGORIES, GITHUB_PATTERNS, dorks_for, selected_categories
+from report import markdown_report
+from search_layer import (
+    BROWSER_ORDER,
+    CANARY_DOMAIN,
+    DEFAULT_ORDER,
+    KNOWN_PROVIDERS,
+    BrowserPool,
+    SearchLayer,
+    build_providers,
+    host_matches,
+)
+
 try:
     from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
     from playwright.sync_api import sync_playwright
@@ -40,7 +54,7 @@ except ImportError:  # the tool still explains itself instead of crashing
     sync_playwright = None
     PLAYWRIGHT_AVAILABLE = False
 
-VERSION = "2.0"
+VERSION = "2.1"
 TOOL_NAME = "LeakScope"
 LOG_FILE = "leakscope.log"
 
@@ -53,23 +67,6 @@ C = {
     "RESET": "\033[0m",
     "BOLD": "\033[1m",
 }
-
-GOOGLE_DORKS = [
-    'site:{d} filetype:env "DB_PASSWORD"',
-    'site:{d} "BEGIN RSA PRIVATE KEY"',
-    'site:{d} inurl:.git/config',
-    'site:{d} intitle:"index of" "backup"',
-    'site:{d} filetype:sql "dump"',
-    'site:{d} "google_api_key"',
-]
-
-GITHUB_KEYWORDS = [
-    "DB_PASSWORD",
-    "DATABASE_URL",
-    "AWS_SECRET_ACCESS_KEY",
-    "api_key",
-    "BEGIN RSA PRIVATE KEY",
-]
 
 # Detection rules.
 #
@@ -149,6 +146,37 @@ PLACEHOLDERS = (
     "secret_here", "password_here", "passwordhere",
 )
 
+# Values published in documentation, tutorials and vendor examples. A scanner
+# that reports these is noise, and noise is what makes people stop reading.
+KNOWN_EXAMPLES = {
+    "AKIAIOSFODNN7EXAMPLE",
+    "AKIAI44QH8DHBEXAMPLE",
+    "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+    "AIzaSyDdI0hCZtE6vySjMm-WEfRq3CPzqKqqsHI",
+    "AIzaSyEXAMPLEEXAMPLEEXAMPLEEXAMPLE12345",
+    "changeme",
+    "change_me",
+    "password",
+    "passw0rd",
+    "test123",
+    "your_key_here",
+    "yourkeyhere",
+    "secret",
+    "admin",
+    "root",
+    "123456",
+    "xxxxxx",
+}
+
+# Phrases that mark text as explaining a leak rather than containing one.
+DOC_PHRASES = (
+    "for example", "e.g.", "tutorial", "documentation", "how to", "in this guide",
+    "sample config", "dummy", "placeholder", "replace with", "walkthrough",
+    "step 1", "walk through", "as an example",
+)
+DOC_PATH_HINTS = ("/docs/", "/doc/", "/blog/", "/help/", "/tutorial", "/guide",
+                  "/wiki/", "/support/", "/faq/")
+
 BLACKLIST_EXTENSIONS = (
     ".css", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".woff", ".woff2", ".ico",
 )
@@ -199,6 +227,74 @@ def mask(value: str) -> str:
     return value[:keep_head] + "*" * stars + value[-keep_tail:]
 
 
+def structural_ok(name: str, value: str, full: str = "") -> tuple[bool, str]:
+    """Is this value capable of being the secret the rule says it is?
+
+    A rule that fires on a shape but never checks the shape is a false
+    positive generator. Each check below is the real constraint of the secret.
+    """
+    if value.strip().upper() in KNOWN_EXAMPLES or value.strip() in KNOWN_EXAMPLES:
+        return False, "known example value"
+    if name == "AWS Access Key":
+        if not re.fullmatch(r"AKIA[0-9A-Z]{16}", value):
+            return False, "not 20 characters in the AKIA shape"
+    elif name == "Firebase API Key":
+        if not re.fullmatch(r"AIza[0-9A-Za-z_\-]{35}", value):
+            return False, "not 39 characters in the AIza shape"
+    elif name == "Private Key":
+        body = re.sub(r"-----[^-]+-----", "", value).strip()
+        compact = re.sub(r"\s+", "", body)
+        if len(compact) < 64:
+            return False, "key body is too short to be a key"
+        if sum(c.isalnum() or c in "+/=" for c in compact) / max(len(compact), 1) < 0.9:
+            return False, "key body is not base64 material"
+    elif name == "Database URL":
+        try:
+            parts = urllib.parse.urlsplit(full or value)
+        except ValueError:
+            return False, "connection string does not parse"
+        if not parts.hostname or not parts.username or not parts.password:
+            return False, "connection string has no username and password"
+    elif name == "Generic Password":
+        if len(value) < 6:
+            return False, "password is too short to be one"
+        if "://" in value or value.startswith("$"):
+            return False, "value is a URL or a variable"
+        if value.isdigit():
+            return False, "value is only digits"
+    return True, ""
+
+
+def documentation_context(text: str, start: int, end: int, window: int = 200) -> bool:
+    """True when the text right around the match is explaining, not leaking."""
+    around = text[max(0, start - window):end + window].lower()
+    return any(phrase in around for phrase in DOC_PHRASES)
+
+
+def documentation_page(text: str, url: str) -> bool:
+    """True when the page as a whole reads like documentation."""
+    lowered = text.lower()
+    markers = sum(1 for phrase in DOC_PHRASES if phrase in lowered)
+    path = urllib.parse.urlsplit(url).path.lower()
+    return markers >= 2 or any(hint in path for hint in DOC_PATH_HINTS)
+
+
+def confidence_for(name: str, value: str, url: str, page_is_docs: bool) -> str:
+    """How sure are we that this is a live secret rather than a mention."""
+    level = 2                                  # 2 HIGH, 1 MEDIUM, 0 LOW
+    if name in ("Private Key", "AWS Access Key", "Firebase API Key", "Database URL"):
+        level = 2
+    elif name == "Generic Password":
+        level = 1
+        if high_entropy_string(value, 3.2) and len(value) >= 12:
+            level = 2
+    if len(value) < 10 and level > 0:
+        level -= 1
+    if page_is_docs and level > 0:
+        level -= 1
+    return ("LOW", "MEDIUM", "HIGH")[level]
+
+
 def looks_like_placeholder(value: str) -> bool:
     lowered = value.lower()
     if any(marker in lowered for marker in PLACEHOLDERS):
@@ -245,19 +341,39 @@ def rule_matches(rule: dict, text: str):
         if rule["gate"] == "entropy":
             if not high_entropy_string(value, rule["min_entropy"]):
                 continue
+        ok, reason = structural_ok(rule["name"], value.strip(), match.group(0))
+        if not ok:
+            logging.debug("Dropped %s (%s): %s", rule["name"], reason, mask(value.strip()))
+            continue
         yield value.strip(), match.start(), match.end()
 
 
-def scan_text(text: str, url: str, redact: bool = False) -> list[dict]:
-    """Run the rule set over one page's HTML. Pure function: no network."""
+def scan_text(text: str, url: str, redact: bool = False,
+              seen_secrets: set | None = None) -> list[dict]:
+    """Run the rule set over one page's HTML. Pure function: no network.
+
+    seen_secrets carries fingerprints across pages, so the same secret found on
+    two pages, or through two providers, is reported once, from the first page
+    that carried it.
+    """
     findings: list[dict] = []
     seen: set[tuple[str, str]] = set()
+    page_is_docs = documentation_page(text, url)
     for rule in RULES:
         for value, start, end in rule_matches(rule, text):
             key = (rule["name"], value)
             if key in seen:
                 continue
             seen.add(key)
+            if documentation_context(text, start, end):
+                logging.debug("Dropped %s in a documentation sentence on %s", rule["name"], url)
+                continue
+            fingerprint = hashlib.sha256(value.encode("utf-8", "replace")).hexdigest()[:16]
+            if seen_secrets is not None:
+                if fingerprint in seen_secrets:
+                    logging.info("Duplicate secret on %s skipped (first seen earlier)", url)
+                    continue
+                seen_secrets.add(fingerprint)
             stored = value if len(value) <= MAX_VALUE_CHARS else value[:MAX_VALUE_CHARS] + "...[truncated]"
             findings.append(
                 {
@@ -267,13 +383,16 @@ def scan_text(text: str, url: str, redact: bool = False) -> list[dict]:
                     "source": "Page Source Analysis",
                     "value": mask(stored) if redact else stored,
                     "context": context_snippet(text, start, end),
+                    "confidence": confidence_for(rule["name"], value, url, page_is_docs),
+                    "fingerprint": fingerprint,
                 }
             )
     return findings
 
 
 def analyze_source(context, url: str, timeout_ms: int = 25000,
-                   max_bytes: int = 2_000_000, redact: bool = False) -> list[dict]:
+                   max_bytes: int = 2_000_000, redact: bool = False,
+                   seen_secrets: set | None = None) -> list[dict]:
     findings: list[dict] = []
     if blacklisted_url(url):
         return findings
@@ -299,7 +418,8 @@ def analyze_source(context, url: str, timeout_ms: int = 25000,
             logging.info("Skipping %s: %d bytes is over the cap", url, len(content))
             return findings
 
-        findings = scan_text(content, url, redact=redact)
+        findings = scan_text(content, url, redact=redact,
+                             seen_secrets=seen_secrets)
     except Exception as exc:                                  # noqa: BLE001
         logging.error("Analyze error %s | %s", url, exc)
     finally:
@@ -314,85 +434,73 @@ def analyze_source(context, url: str, timeout_ms: int = 25000,
 
 
 # --------------------------------------------------------------------------
-# search engines
+# the search phase
 # --------------------------------------------------------------------------
-def unwrap_google_link(href: str) -> str | None:
-    """Google wraps results as /url?q=<real url>. The old code dropped them."""
-    if not href:
-        return None
-    if href.startswith("/url?"):
-        query = urllib.parse.parse_qs(urllib.parse.urlsplit(href).query)
-        for key in ("q", "url"):
-            if query.get(key):
-                href = query[key][0]
-                break
-        else:
-            return None
-    if not href.startswith("http"):
-        return None
-    return href
+def provider_banner(entries: list[dict]) -> None:
+    """Print what every provider did, so a blocked scan is never a mystery."""
+    print(f"\n{C['BOLD']}SEARCH PROVIDERS{C['RESET']}")
+    for entry in entries:
+        colour = C["LOW"] if entry["status"] == "ready" else C["MEDIUM"]
+        detail = entry["detail"] or "answered the canary"
+        print(f"  {colour}{entry['provider']:<12} {entry['status']:<11}{C['RESET']} "
+              f"{detail[:110]}")
+    print("-" * 60)
 
 
-def result_links(page, target: str) -> set[str]:
-    links: set[str] = set()
-    for anchor in page.query_selector_all("a"):
-        real = unwrap_google_link(anchor.get_attribute("href"))
-        if real and target in real:
-            links.add(real)
-    return links
+def run_search_phase(layer: SearchLayer, target: str, state: dict, args,
+                     analyze=None) -> None:
+    """Run every dork through the search layer, then analyze what came back.
 
+    The layer decides which provider answers each dork and records why the
+    others did not. This function only reads the result links, keeps the ones
+    on the target domain and hands the pages to the rule engine.
+    """
+    if analyze is None:
+        def analyze(url: str):
+            # Read the pool each time: a browser rotation during the scan
+            # closes the old context.
+            return analyze_source(state["pool"].context(), url,
+                                  timeout_ms=args.timeout * 1000, redact=args.redact,
+                                  seen_secrets=state["seen_secrets"])
 
-def run_google_engine(page, context, target: str, state: dict, args) -> None:
-    for dork in GOOGLE_DORKS:
+    for dork in state["dorks"]:
         state["step"] += 1
         update_progress(state)
         query = dork.format(d=target)
-        try:
-            page.goto("https://www.google.com", wait_until="domcontentloaded",
-                      timeout=args.timeout * 1000)
-            box = page.locator("textarea[name='q'], input[name='q']").first
-            box.fill(query)
-            page.keyboard.press("Enter")
-            try:
-                page.wait_for_selector("#search, #rso", timeout=10000)
-            except PlaywrightTimeoutError:
-                current = page.url.lower()
-                if any(word in current for word in ("consent", "sorry", "captcha")):
-                    state["blocked_dorks"] += 1
-                    logging.warning(
-                        "Google blocked this request (consent or captcha page) for dork: %s",
-                        query,
-                    )
-                else:
-                    logging.warning("No result container for dork: %s", query)
+        outcome = layer.search(query, args.max_pages, scope=target)
+        if not outcome.answered:
+            state["dorks_failed"] += 1
+            logging.warning("No provider answered this dork: %s", query)
+            continue
+        state["dorks_served"] += 1
+        state["provider_usage"][outcome.provider] = (
+            state["provider_usage"].get(outcome.provider, 0) + 1
+        )
+        if not outcome.results:
+            state["dorks_empty"] += 1
+            logging.info("%s answered this dork with no results on %s",
+                         outcome.provider, target)
+            continue
+
+        pages_this_dork = 0
+        for result in outcome.results:
+            if result.url in state["processed"]:
                 continue
-
-            links = result_links(page, target)
-            if not links:
-                logging.info("Dork returned no in-scope links: %s", query)
-
-            for url in sorted(links):
-                if url in state["processed"]:
-                    continue
-                if state["pages_analyzed"] >= args.max_pages:
-                    logging.info("Page cap %d reached, stopping this dork", args.max_pages)
-                    break
-                state["processed"].add(url)
-                state["pages_analyzed"] += 1
-                for finding in analyze_source(
-                    context, url, timeout_ms=args.timeout * 1000, redact=args.redact
-                ):
-                    finding["source"] = "Google Source Analysis"
-                    state["found"].append(finding)
-                    print(
-                        f"\n{C[finding['risk']]}[{finding['risk']}] "
-                        f"{finding['type']} -> {url}{C['RESET']}"
-                    )
-                    print(f"  {mask(finding['value'])}  |  {finding['context'][:120]}")
-            time.sleep(random.uniform(args.min_delay, args.max_delay))
-        except Exception as exc:                              # noqa: BLE001
-            state["errors"] += 1
-            logging.error("Google engine error | %s", exc)
+            if pages_this_dork >= args.max_pages:
+                logging.info("Page cap %d reached, stopping this dork", args.max_pages)
+                break
+            state["processed"].add(result.url)
+            state["pages_analyzed"] += 1
+            pages_this_dork += 1
+            for finding in analyze(result.url):
+                finding["source"] = f"{outcome.provider} Source Analysis"
+                state["found"].append(finding)
+                print(
+                    f"\n{C[finding['risk']]}[{finding['risk']}] "
+                    f"{finding['type']} -> {result.url}{C['RESET']}"
+                )
+                print(f"  {mask(finding['value'])}  |  {finding['context'][:120]}")
+        time.sleep(random.uniform(args.min_delay, args.max_delay))
 
 
 def run_github_engine(target: str, state: dict, args) -> None:
@@ -411,7 +519,7 @@ def run_github_engine(target: str, state: dict, args) -> None:
         "Accept": "application/vnd.github+json",
         "User-Agent": f"{TOOL_NAME}/{VERSION}",
     }
-    for keyword in GITHUB_KEYWORDS:
+    for keyword in GITHUB_PATTERNS:
         state["step"] += 1
         update_progress(state)
         query = urllib.parse.quote(f'{keyword} "{target}"')
@@ -478,6 +586,12 @@ def summary_report(found: list[dict]) -> None:
 
 def build_report(target: str, state: dict, args) -> dict:
     finished = datetime.now(timezone.utc)
+    # The duration comes from the same pair of timestamps the report prints,
+    # so the header and the elapsed line can never disagree.
+    try:
+        started = datetime.fromisoformat(state["started_iso"])
+    except (KeyError, TypeError, ValueError):
+        started = finished
     counts: dict[str, int] = {}
     for finding in state["found"]:
         counts[finding["risk"]] = counts.get(finding["risk"], 0) + 1
@@ -488,15 +602,27 @@ def build_report(target: str, state: dict, args) -> dict:
             "target": target,
             "started_at": state["started_iso"],
             "finished_at": finished.isoformat(timespec="seconds"),
-            "duration_seconds": round(time.time() - state["started"], 1),
-            "google_dorks": len(GOOGLE_DORKS),
+            "duration_seconds": round((finished - started).total_seconds(), 1),
+            "dorks": len(state["dorks"]),
+            "categories": state["categories"],
+            "dorks_served": state["dorks_served"],
+            "dorks_empty": state["dorks_empty"],
+            "dorks_failed": state["dorks_failed"],
             "github_engine": bool(os.environ.get("GITHUB_TOKEN", "").strip()) and not args.no_github,
             "pages_analyzed": state["pages_analyzed"],
-            "blocked_dorks": state["blocked_dorks"],
+            "blocked_queries": state["blocked_queries"],
             "errors": state["errors"],
             "findings": len(state["found"]),
             "counts_by_risk": counts,
             "values_redacted": bool(args.redact),
+        },
+        "search": {
+            "canary_domain": args.canary_domain,
+            "queries_sent": state["queries_sent"],
+            "browser_rotations": state["browser_rotations"],
+            "browser": state["browser"],
+            "providers": state["providers"],
+            "dorks_served_by": state["provider_usage"],
         },
         "rules": [
             {"name": r["name"], "risk": r["risk"], "gate": r["gate"]} for r in RULES
@@ -534,6 +660,56 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--min-delay", type=float, default=5.0, help="minimum pause between dorks (default 5s)")
     parser.add_argument("--max-delay", type=float, default=10.0, help="maximum pause between dorks (default 10s)")
     parser.add_argument("--no-github", action="store_true", help="skip the GitHub engine even if GITHUB_TOKEN is set")
+    parser.add_argument(
+        "--providers", default=",".join(DEFAULT_ORDER),
+        help="comma separated provider order, tried left to right (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--no-api", action="store_true",
+        help="skip the API-key providers even when GOOGLE_CSE_KEY / BRAVE_API_KEY are set",
+    )
+    parser.add_argument(
+        "--searx-url", default=os.environ.get("LEAKSCOPE_SEARX_URL", ""),
+        help="SearXNG instance to use as a provider (or set LEAKSCOPE_SEARX_URL)",
+    )
+    parser.add_argument(
+        "--canary-domain", default=CANARY_DOMAIN,
+        help="domain used to check that a provider honours site: before it is trusted (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--providers-per-dork", type=int, default=3,
+        help="how many providers may be tried for one dork (default 3)",
+    )
+    parser.add_argument(
+        "--provider-fail-limit", type=int, default=2,
+        help="disable a provider after this many failures in a row (default 2)",
+    )
+    parser.add_argument(
+        "--category", action="append", default=[],
+        help=(
+            "dork category to run, repeatable, or 'all' (default all). "
+            "Categories: " + ", ".join(CATEGORIES)
+        ),
+    )
+    parser.add_argument(
+        "--list-dorks", action="store_true",
+        help="print the dork categories and how many queries each one costs, then exit",
+    )
+    parser.add_argument(
+        "--browser", default="chromium",
+        help=(
+            "browser engines in order, comma separated, rotated when one is "
+            f"challenged (default chromium; available: {', '.join(BROWSER_ORDER)})"
+        ),
+    )
+    parser.add_argument(
+        "--max-queries", type=int, default=0,
+        help="stop sending queries after this many, 0 for no limit (default 0)",
+    )
+    parser.add_argument(
+        "--format", choices=("json", "markdown", "both"), default="both",
+        help="report format: the JSON record, the readable report, or both (default both)",
+    )
     parser.add_argument("--headful", action="store_true", help="show the browser window")
     parser.add_argument("--redact", action="store_true", help="mask secret values in the report and terminal")
     parser.add_argument("--verbose", action="store_true", help="debug logging")
@@ -546,6 +722,41 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         parser.error("--timeout must be at least 1 second")
     if args.max_pages < 1:
         parser.error("--max-pages must be at least 1")
+    if args.providers_per_dork < 1:
+        parser.error("--providers-per-dork must be at least 1")
+    if args.provider_fail_limit < 1:
+        parser.error("--provider-fail-limit must be at least 1")
+
+    names = [n.strip().lower() for n in args.providers.split(",") if n.strip()]
+    if args.no_api:
+        names = [n for n in names if n not in ("google-cse", "brave-api")]
+    unknown = [n for n in names if n not in KNOWN_PROVIDERS]
+    if unknown:
+        parser.error(
+            f"unknown provider(s): {', '.join(unknown)}. "
+            f"Known: {', '.join(sorted(KNOWN_PROVIDERS))}"
+        )
+    if not names:
+        parser.error("no search provider left to try")
+    args.provider_names = names
+
+    browsers = [b.strip().lower() for b in args.browser.split(",") if b.strip()]
+    unknown_browsers = [b for b in browsers if b not in BROWSER_ORDER]
+    if unknown_browsers:
+        parser.error(
+            f"unknown browser(s): {', '.join(unknown_browsers)}. "
+            f"Known: {', '.join(BROWSER_ORDER)}"
+        )
+    if not browsers:
+        parser.error("no browser left to launch")
+    args.browser_list = browsers
+
+    try:
+        args.categories = selected_categories(args.category)
+    except ValueError as exc:
+        parser.error(str(exc))
+    if args.max_queries < 0:
+        parser.error("--max-queries cannot be negative")
     return args
 
 
@@ -563,14 +774,65 @@ def resolve_target(args: argparse.Namespace) -> str:
     return target
 
 
+def print_budget(args, dorks: list[str], github_on: bool) -> None:
+    """Say what the scan is about to spend before it spends it.
+
+    Every dork can cost up to --providers-per-dork queries plus the one canary
+    query per provider. Free providers pace themselves, so a large library
+    costs minutes of waiting, not just queries.
+    """
+    canaries = len(args.provider_names)
+    worst = len(dorks) * args.providers_per_dork + canaries
+    if github_on:
+        worst += len(GITHUB_PATTERNS)
+    paced_seconds = len(dorks) * 4
+    print(f"{C['BOLD']}SCAN BUDGET{C['RESET']}")
+    print(f"  categories      : {', '.join(args.categories)}")
+    print(f"  dorks           : {len(dorks)}")
+    print(f"  providers       : {len(args.provider_names)} ({', '.join(args.provider_names)})")
+    print(f"  canary queries  : {canaries}")
+    if github_on:
+        print(f"  github patterns : {len(GITHUB_PATTERNS)}")
+    print(f"  worst case      : {worst} queries"
+          + (f", capped at {args.max_queries}" if args.max_queries else ""))
+    print(f"  pacing          : free providers wait 2-4s per query, so expect at least "
+          f"{paced_seconds // 60} min of waiting on the search step alone")
+    if args.max_queries and worst > args.max_queries:
+        print(f"  {C['MEDIUM']}note: the cap will stop the scan before every dork runs{C['RESET']}")
+    print("-" * 60)
+
+
+def scan_outcome(state: dict) -> int:
+    """The exit contract, in one place so it can be tested without a browser.
+
+    1 findings, 3 when no provider answered a single dork, 0 only when at
+    least one provider answered and nothing was found.
+    """
+    if state["found"]:
+        return 1
+    if state["dorks_served"] == 0:
+        return 3
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(sys.argv[1:] if argv is None else argv)
     setup_logging(args.verbose)
+
+    if args.list_dorks:
+        print(f"{C['BOLD']}DORK CATEGORIES{C['RESET']}")
+        for name, items in CATEGORIES.items():
+            print(f"  {name:<20} {len(items):3d} dorks")
+        print(f"  {'github-patterns':<20} {len(GITHUB_PATTERNS):3d} keywords")
+        print(f"  {'total':<20} {sum(len(v) for v in CATEGORIES.values()):3d} dorks")
+        return 0
+
     target = resolve_target(args)
 
     print(f"{C['INFO']}{C['BOLD']}{TOOL_NAME} {VERSION} - Passive Recon & Leak Detection{C['RESET']}")
     print(f"{C['LOW']}{C['BOLD']}Author: kareem jaafar{C['RESET']}")
     print(f"{C['BOLD']}Target: {target}{C['RESET']}")
+    print(f"{C['BOLD']}Browser: {', '.join(args.browser_list)}{C['RESET']}")
     logging.info("Initializing environment")
 
     if not PLAYWRIGHT_AVAILABLE:
@@ -581,33 +843,69 @@ def main(argv: list[str] | None = None) -> int:
         return 3
 
     github_on = bool(os.environ.get("GITHUB_TOKEN", "").strip()) and not args.no_github
+    dorks = dorks_for(args.categories)
+    if not dorks:
+        logging.error("no dorks selected")
+        return 2
     state = {
         "found": [],
         "processed": set(),
         "started": time.time(),
         "started_iso": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "step": 0,
-        "total_steps": len(GOOGLE_DORKS) + (len(GITHUB_KEYWORDS) if github_on else 0),
+        "total_steps": len(dorks) + (len(GITHUB_PATTERNS) if github_on else 0),
         "pages_analyzed": 0,
-        "blocked_dorks": 0,
+        "dorks_served": 0,
+        "dorks_failed": 0,
+        "dorks_empty": 0,
+        "blocked_queries": 0,
         "errors": 0,
+        "provider_usage": {},
+        "providers": [],
+        "context": None,
+        "dorks": dorks,
+        "categories": args.categories,
+        "seen_secrets": set(),
+        "queries_sent": 0,
+        "browser_rotations": 0,
+        "browser": "",
     }
+    print_budget(args, dorks, github_on)
 
     try:
         with sync_playwright() as playwright:
-            browser = playwright.chromium.launch(headless=not args.headful)
-            context = browser.new_context(
-                user_agent=(
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-                ),
-                viewport={"width": 1920, "height": 1080},
+            pool = BrowserPool(playwright, names=args.browser_list,
+                               headless=not args.headful)
+            state["pool"] = pool
+
+            providers = build_providers(
+                args.provider_names, browser=pool,
+                searx_url=args.searx_url, timeout=args.timeout,
             )
-            page = context.new_page()
-            run_google_engine(page, context, target, state, args)
+            layer = SearchLayer(
+                providers,
+                canary_domain=args.canary_domain,
+                fail_limit=args.provider_fail_limit,
+                providers_per_dork=args.providers_per_dork,
+                browser=pool,
+                max_queries=args.max_queries,
+            )
+            logging.info("Checking %d search providers before running the dorks", len(providers))
+            provider_banner(layer.self_check())
+            if not layer.ready():
+                logging.warning(
+                    "No provider answered the canary. The dorks will fail rather than "
+                    "report a clean target."
+                )
+
+            run_search_phase(layer, target, state, args)
             if github_on:
                 run_github_engine(target, state, args)
-            browser.close()
+            state["providers"] = layer.report()
+            state["queries_sent"] = layer.queries
+            state["browser_rotations"] = layer.rotations
+            state["browser"] = pool.summary()
+            pool.close()
     except KeyboardInterrupt:
         logging.warning("Scan interrupted by user")
         return 130
@@ -615,38 +913,44 @@ def main(argv: list[str] | None = None) -> int:
         logging.error("Scan failed: %s", exc)
         return 3
 
+    state["blocked_queries"] = sum(
+        1 for entry in state["providers"]
+        for failure in entry["failures"] if failure["reason"] == "blocked"
+    )
+
     print("\n" + "=" * 60)
-    if state["blocked_dorks"]:
-        logging.warning(
-            "Google refused %d of %d dorks with a consent or captcha page",
-            state["blocked_dorks"],
-            len(GOOGLE_DORKS),
-        )
+    provider_banner(state["providers"])
     report_path = args.output
     if not report_path:
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         report_path = f"leakscope-{safe_filename(target)}-{stamp}.json"
-    write_report(build_report(target, state, args), report_path)
+    report_data = build_report(target, state, args)
+    if args.format in ("json", "both"):
+        write_report(report_data, report_path)
+    markdown_path = ""
+    if args.format in ("markdown", "both"):
+        markdown_path = os.path.splitext(report_path)[0] + ".md"
+        with open(markdown_path, "w", encoding="utf-8") as handle:
+            handle.write(markdown_report(report_data))
 
-    if state["found"]:
+    code = scan_outcome(state)
+    if code == 1:
         print(f"{C['CRITICAL']}{C['BOLD']}SCAN COMPLETE: {len(state['found'])} FINDINGS{C['RESET']}")
         summary_report(state["found"])
+    elif code == 3:
+        # Every provider refused or returned junk. Saying "no leaks" here would
+        # be the lie this tool used to tell, so report the scan as incomplete.
+        print(f"{C['HIGH']}SCAN INCOMPLETE: no search provider could run a dork{C['RESET']}")
+        print(f"{C['INFO']}Every provider and its reason is listed above and in the report."
+              f"{C['RESET']}")
+    else:
+        print(f"{C['LOW']}No public leaks detected for {target}{C['RESET']}")
+    if args.format in ("json", "both"):
         print(f"{C['INFO']}Report saved: {report_path}{C['RESET']}")
-        print("=" * 60)
-        return 1
-
-    if state["pages_analyzed"] == 0 and state["blocked_dorks"] >= len(GOOGLE_DORKS):
-        # Saying "no leaks" after reading zero pages is the lie this tool used
-        # to tell. Report the scan as incomplete instead.
-        print(f"{C['HIGH']}SCAN INCOMPLETE: 0 pages were read, Google refused every dork{C['RESET']}")
-        print(f"{C['INFO']}Report saved: {report_path}{C['RESET']}")
-        print("=" * 60)
-        return 3
-
-    print(f"{C['LOW']}No public leaks detected for {target}{C['RESET']}")
-    print(f"{C['INFO']}Report saved: {report_path}{C['RESET']}")
+    if markdown_path:
+        print(f"{C['INFO']}Readable report: {markdown_path}{C['RESET']}")
     print("=" * 60)
-    return 0
+    return code
 
 
 if __name__ == "__main__":
