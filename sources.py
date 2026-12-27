@@ -24,7 +24,7 @@ try:
 except ImportError:  # the scan still runs without them
     requests = None
 
-USER_AGENT = "LeakScope/2.2 (+passive OSINT)"
+USER_AGENT = "LeakScope/2.4 (+passive OSINT)"
 
 # Path fragments worth pulling out of an archive listing. These are the files
 # that carry secrets and that nobody remembers are still there.
@@ -36,14 +36,41 @@ INTERESTING_SUFFIXES = (
 INTERESTING_FRAGMENTS = (
     ".git/config", ".git/head", ".svn/entries", ".svn/wc.db", ".hg/", ".bzr/",
     "backup", "dump", "debug", "phpinfo", "server-status", "/logs/", "wp-config",
-    "id_rsa", "credentials", "secret",
+    "id_rsa", "credentials", "secret", ".env.",
 )
+
+# Files whose contents are not text. They can hold secrets (a SQLite database
+# is where a scraper's dumps end up, a .p12 is a certificate bundle), but a
+# database read as text produces noise, not leaks. They are listed in the
+# report and left alone.
+BINARY_SUFFIXES = (
+    ".sqlite", ".sqlite3", ".db", ".p12", ".pfx", ".jks", ".zip", ".tar",
+    ".gz", ".7z", ".tgz",
+)
+
+
+def is_binary_file(url: str) -> bool:
+    """True when the archived file is a container, not text worth reading."""
+    path = urllib.parse.urlsplit(url).path.lower()
+    return path.endswith(BINARY_SUFFIXES)
 
 
 def interesting(url: str) -> bool:
     """True when an archived URL looks like the kind of file worth reading."""
     path = urllib.parse.urlsplit(url).path.lower()
     return path.endswith(INTERESTING_SUFFIXES) or any(f in path for f in INTERESTING_FRAGMENTS)
+
+
+# The archive applies this pattern itself, so it has to describe the end of the
+# path rather than a known extension. .git/config, .git-credentials, id_rsa and
+# .env.production carry secrets and either have no extension or hide behind a
+# suffix that a bare extension list never matches.
+WAYBACK_PATH_FILTER = (
+    r"original:(?i).*(\.(env|sql|bak|backup|old|log|ya?ml|ini|"
+    r"conf|config|properties|key|pem|ppk|txt|json|xml|csv)"
+    r"|\.env\.[\w.-]+|\.git/(config|head)|\.git-credentials"
+    r"|\.svn/entries|id_rsa|wp-config\.php[~.\w]*)(\?.*)?$"
+)
 
 
 def wayback_entries(domain: str, limit: int = 200, timeout: int = 30) -> list[dict]:
@@ -60,9 +87,7 @@ def wayback_entries(domain: str, limit: int = 200, timeout: int = 30) -> list[di
         ("output", "json"),
         ("fl", "original,timestamp,statuscode"),
         ("filter", "statuscode:200"),
-        ("filter", r"original:(?i).*\.(env|sql|bak|backup|old|log|yml|yaml|ini|"
-                   r"conf|config|properties|key|pem|p12|pfx|ppk|txt|json|xml|csv)"
-                   r"(\?.*)?$"),
+        ("filter", WAYBACK_PATH_FILTER),
         ("collapse", "urlkey"),
         ("limit", str(max(1, limit))),
     ]
@@ -115,6 +140,10 @@ def wayback_fetch(timestamp: str, url: str, max_bytes: int = 2_000_000,
     The id_ suffix on the timestamp asks the replay endpoint for the original
     bytes instead of its own rewritten copy with the Wayback banner and the
     link rewriting in it.
+
+    The body comes back decoded, so a binary file arrives with its NUL bytes
+    intact. The caller checks for them before running the rules: a database
+    read as text finds noise, not leaks.
     """
     if requests is None or not timestamp:
         return ""

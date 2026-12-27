@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
-SEVERITY_ORDER = ("CRITICAL", "HIGH", "MEDIUM", "LOW")
+SEVERITY_ORDER = ("CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO")
 CONFIDENCE_ORDER = ("HIGH", "MEDIUM", "LOW")
 
 # What each finding type means and how to fix it. Written for the person who
@@ -84,6 +84,13 @@ GUIDANCE = {
         "Confirm whether the repository belongs to the target, tell the owner, "
         "and rotate the credential if it is real.",
     ),
+    "Archived Binary File": (
+        "The Wayback Machine kept a copy of a binary file from this domain - a "
+        "database, a certificate bundle or an archive. Nothing in it was read, "
+        "so this is not a finding; it is a file worth opening yourself.",
+        "Download it from the archive URL if it is yours, check whether it holds "
+        "credentials or customer data, and remove it from the web root if it does.",
+    ),
 }
 
 
@@ -107,10 +114,18 @@ def headline(findings) -> str:
     """One sentence that names every count the table below it shows.
 
     The sentence and the table are read together, so they must never disagree:
-    the sentence is built from the same counts, severity by severity.
+    the sentence is built from the same counts, severity by severity. INFO
+    records are archive notes, not leaks, so they are counted separately and
+    never make a clean scan read as a breach.
     """
     counts = severity_counts(findings)
+    notes = counts.pop("INFO", 0)
     if not counts:
+        if notes:
+            listed = ("An archived binary file is listed" if notes == 1
+                      else f"{notes} archived binary files are listed")
+            return (f"No exposed secrets were found. {listed} at the end of this "
+                    f"report and was not downloaded.")
         return "No exposed secrets were found in the pages that were read."
     total = sum(counts.values())
     parts = [f"{counts[level]} {level.lower()}" for level in SEVERITY_ORDER if counts.get(level)]

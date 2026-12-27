@@ -6,7 +6,7 @@ You give it a domain. It runs a library of search dorks against that domain thro
 
 It only reads public search results. It does not exploit anything, brute force, log in, crawl a site, or bypass authentication.
 
-**Version 2.3**
+**Version 2.4**
 
 ---
 
@@ -48,13 +48,13 @@ python3 recon-leaks.py example.com
 3. **Run each dork.** The providers are tried in order. A captcha, a consent wall, a 403 or a 429 moves to the next provider. A provider that answers with results but none on the target domain is treated as broken, not empty, because that is what silently ignoring `site:` looks like.
 4. **Read the pages.** In-scope result links are opened once each (deduplicated across dorks and providers), up to `--max-pages` per dork, skipping images, video, PDFs, archives and fonts, and pages over 2 MB.
 5. **Filter.** Each match must pass its rule's gate, a structural check for that secret type, the placeholder and known-example lists, and a documentation-context check.
-6. **Read the archive.** The Wayback Machine's CDX API lists every URL it kept for the domain; the ones that look like env files, SQL dumps, keys, git metadata or backups are read directly. Files that were deleted from the site years ago are still there.
+6. **Read the archive.** The Wayback Machine's CDX API lists every URL it kept for the domain; the ones that look like env files, SQL dumps, keys, git metadata or backups are read directly. Files that were deleted from the site years ago are still there. The match is on the end of the path, not on a list of extensions, so `.git/config`, `.git-credentials`, `id_rsa`, `.env.production`, `.svn/entries` and `wp-config.php` are all included. Binaries the archive kept (a `.sqlite` database, a `.p12` bundle) are listed as INFO notes in the report and not downloaded: a database read as text is noise, not a leak.
 7. **Read the page's JavaScript.** Up to `--js` script files per page, from the same host, are downloaded and scanned, because API keys and config are usually shipped there.
 8. **Write the reports.** A JSON record for machines, a Markdown report for people.
 
 Each provider is paced: 1s between API calls, 2s between plain-HTTP queries, 4s between browser queries. Each dork is separated by a random pause (`--min-delay` / `--max-delay`).
 
-A scan can be interrupted and resumed. `--state file.json` writes progress after every dork and after the archive and GitHub stages; `--resume file.json` continues where it stopped, keeps saving into the same file, and refuses a state file that belongs to a different target. Ctrl+C writes the state and the report before exiting, so the findings are never lost.
+A scan can be interrupted and resumed. `--state file.json` writes progress after every dork and after the archive and GitHub stages; `--resume file.json` continues where it stopped, keeps saving into the same file, and refuses a state file that belongs to a different target. Ctrl+C writes the state and the report before exiting, so the findings are never lost: the report keeps the provider table, the run ends with `SCAN INTERRUPTED: partial results only`, and the exit code is `130`.
 
 ---
 
@@ -189,8 +189,9 @@ A dork can cost up to `--providers-per-dork` queries plus one canary per provide
 | `1` | Scan finished, findings found. |
 | `2` | Bad usage or bad configuration. |
 | `3` | Runtime failure, or **SCAN INCOMPLETE**: no provider answered a single dork. |
+| `130` | **SCAN INTERRUPTED**: Ctrl+C stopped the scan. The report holds what was read so far. |
 
-`3` matters in scripts. It means "this scan did not cover what it was supposed to", so do not read it as clean.
+`3` matters in scripts. It means "this scan did not cover what it was supposed to", so do not read it as clean. `130` means the same thing for a different reason: the scan was cut short, so a clean result would be a claim it never earned.
 
 ---
 
@@ -198,7 +199,7 @@ A dork can cost up to `--providers-per-dork` queries plus one canary per provide
 
 `report.json` is the record. `report.md` is the same data shaped for a person:
 
-1. **Executive summary**: counts per severity and one line saying what matters most.
+1. **Executive summary**: counts per severity and one line saying what matters most. `INFO` records are archive notes (a binary file the archive kept), not leaks, and they are counted separately from the severities.
 2. **Findings, most serious first**: type, severity, confidence, URL, masked value, context, why it matters, and the concrete fix.
 3. **Appendix**: every finding in one table.
 4. **Scan metadata**: providers used, why each other provider was skipped, dorks run, pages analysed, queries sent, browser.
@@ -206,7 +207,7 @@ A dork can cost up to `--providers-per-dork` queries plus one canary per provide
 ```json
 {
     "tool": "LeakScope",
-    "version": "2.2",
+    "version": "2.4",
     "scan": {
         "target": "example.com",
         "dorks": 12,
@@ -305,6 +306,8 @@ Each run also writes `leakscope.log` next to the report.
 ## Redirects
 
 Every streamed read (an archived file, a `.sql` or `.key`, a JavaScript file) checks the final URL after redirects. If a redirect leaves the target domain, the body is discarded and the reason is logged, so a link cannot walk the scanner onto somebody else's host.
+
+The browser checks the same thing. A page that is opened in the browser and lands on another host after redirects is not read at all: nothing from it is scanned or recorded, and the log says `Redirected off target`. Subdomains of the target stay in scope.
 
 ## Passive, but not fully passive
 

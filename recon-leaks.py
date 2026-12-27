@@ -33,7 +33,7 @@ import urllib.parse
 from datetime import datetime, timezone
 
 from dorks import CATEGORIES, GITHUB_PATTERNS, dorks_for, selected_categories
-from sources import crtsh_subdomains, interesting, wayback_entries, wayback_fetch
+from sources import crtsh_subdomains, interesting, is_binary_file, wayback_entries, wayback_fetch
 from report import markdown_report
 from search_layer import (
     BROWSER_ORDER,
@@ -61,7 +61,7 @@ except ImportError:  # the tool still explains itself instead of crashing
     sync_playwright = None
     PLAYWRIGHT_AVAILABLE = False
 
-VERSION = "2.3"
+VERSION = "2.4"
 TOOL_NAME = "LeakScope"
 LOG_FILE = "leakscope.log"
 
@@ -508,6 +508,20 @@ DOWNLOAD_EXTENSIONS = (
 )
 
 
+def host_in_scope(host: str, scope: str) -> bool:
+    """True when host is the scope itself or a subdomain of it.
+
+    An empty scope means nothing to enforce. ".example.com" and not
+    "example.com": evil-example.com is a different domain that happens to end
+    with the same letters.
+    """
+    host = (host or "").lower().strip(".")
+    scope = (scope or "").lower().strip(".")
+    if not host or not scope:
+        return True
+    return host == scope or host.endswith("." + scope)
+
+
 def fetch_text(url: str, max_bytes: int = 2_000_000, timeout: int = 25,
                stay_on: str = "") -> str:
     """Download a file the browser cannot render, with a hard byte cap.
@@ -521,7 +535,7 @@ def fetch_text(url: str, max_bytes: int = 2_000_000, timeout: int = 25,
     try:
         response = requests.get(
             url, timeout=timeout, stream=True, allow_redirects=True,
-            headers={"User-Agent": "Mozilla/5.0 (compatible; LeakScope/2.2)"},
+            headers={"User-Agent": "Mozilla/5.0 (compatible; LeakScope/2.4)"},
         )
     except Exception as exc:                                  # noqa: BLE001
         logging.warning("Download failed %s | %s", url, exc)
@@ -531,8 +545,8 @@ def fetch_text(url: str, max_bytes: int = 2_000_000, timeout: int = 25,
         return ""
     # A redirect is not permission to leave the target.
     if stay_on:
-        final_host = (urllib.parse.urlsplit(response.url).hostname or "").lower()
-        if not (final_host == stay_on or final_host.endswith("." + stay_on)):
+        final_host = urllib.parse.urlsplit(response.url).hostname or ""
+        if not host_in_scope(final_host, stay_on):
             logging.warning("Refusing %s: it redirected off the target to %s",
                             url, final_host or "an unknown host")
             response.close()
@@ -632,6 +646,16 @@ def analyze_source(context, url: str, timeout_ms: int = 25000,
                 return scan_text(body, url, redact=redact, seen_secrets=seen_secrets)
             return findings
         if response is None:
+            return findings
+
+        # page.goto follows redirects. A page that lands on another host is not
+        # the target's page, whatever it contains: do not read it, do not record
+        # it. This is the browser's version of the check fetch_text does.
+        final_host = urllib.parse.urlsplit(page.url).hostname or ""
+        scope = stay_on or (urllib.parse.urlsplit(url).hostname or "")
+        if not host_in_scope(final_host, scope):
+            logging.warning("Redirected off target: %s landed on %s, not reading it",
+                            url, final_host or "an unknown host")
             return findings
 
         ctype = (response.headers or {}).get("content-type", "").lower()
@@ -746,6 +770,33 @@ def run_search_phase(layer: SearchLayer, target: str, state: dict, args,
         time.sleep(random.uniform(args.min_delay, args.max_delay))
 
 
+ARCHIVE_BINARY_TYPE = "Archived Binary File"
+
+
+def note_archived_binary(state: dict, url: str, stamp: str) -> None:
+    """Record that the archive holds a binary file, without downloading it.
+
+    A SQLite database or a certificate bundle can hold secrets, but a database
+    read as text finds noise, not leaks. The note says the file exists and where
+    it is, so the owner can look at it themselves. It is an INFO record, not a
+    finding: nothing in it has been read.
+    """
+    if any(f.get("url") == url and f.get("type") == ARCHIVE_BINARY_TYPE
+           for f in state["found"]):
+        return
+    state["found"].append({
+        "url": url,
+        "type": ARCHIVE_BINARY_TYPE,
+        "risk": "INFO",
+        "source": "Wayback archive",
+        "value": "",
+        "context": "Binary file: listed in the archive, not downloaded",
+        "confidence": "HIGH",
+        "archived_at": stamp,
+    })
+    print(f"{C['INFO']}[INFO] archived binary file -> {url} (not downloaded){C['RESET']}")
+
+
 def run_wayback_phase(target: str, state: dict, args) -> None:
     """Read what the Wayback Machine kept and run the rules over it.
 
@@ -757,26 +808,47 @@ def run_wayback_phase(target: str, state: dict, args) -> None:
     """
     entries = wayback_entries(target, limit=args.wayback_limit,
                               timeout=max(15, args.timeout))
-    state["wayback_urls"] = len(entries)
+    # Accumulate: the apex and every subdomain get their own pass, and the
+    # report has to show what all of them found, not the last one.
+    state["wayback_urls"] += len(entries)
     wanted = [entry for entry in entries if interesting(entry["url"])]
-    state["wayback_interesting"] = len(wanted)
+    state["wayback_interesting"] += len(wanted)
     print(f"{C['INFO']}Wayback: {len(entries)} archived URLs, "
           f"{len(wanted)} worth reading{C['RESET']}")
     if not wanted:
         return
 
-    budget = min(len(wanted), args.wayback_files)
+    binaries = [entry for entry in wanted if is_binary_file(entry["url"])]
+    if binaries:
+        print(f"{C['INFO']}Wayback: {len(binaries)} binary file(s) listed, "
+              f"not downloaded{C['RESET']}")
+
+    budget = min(len(wanted) - len(binaries), args.wayback_files)
     print(f"{C['INFO']}Wayback: reading up to {budget} archived files{C['RESET']}")
-    for entry in wanted[:budget]:
+    fetched = 0
+    for entry in wanted:
         url = entry["url"]
         stamp = entry["timestamp"]
         if url in state["processed"]:
             continue
+        if is_binary_file(url):
+            state["processed"].add(url)
+            note_archived_binary(state, url, stamp)
+            continue
+        if fetched >= budget:
+            break
+        fetched += 1
         state["processed"].add(url)
         body = wayback_fetch(stamp, url, max_bytes=2_000_000,
                              timeout=max(15, args.timeout))
         state["wayback_fetched"] += 1
         if not body:
+            continue
+        # A NUL byte in the first 4 KB means the archived copy is not text,
+        # whatever its name says. Listing it is useful; scanning it is noise.
+        if "\x00" in body[:4096]:
+            logging.info("Archived copy of %s is binary, not scanning it", url)
+            note_archived_binary(state, url, stamp)
             continue
         findings = scan_text(body, url, redact=args.redact,
                              seen_secrets=state["seen_secrets"])
@@ -904,7 +976,7 @@ def summary_report(found: list[dict]) -> None:
         stats[finding["risk"]] = stats.get(finding["risk"], 0) + 1
     print("\n" + "-" * 60)
     print(f"{C['BOLD']}SUMMARY REPORT{C['RESET']}")
-    for risk in ["CRITICAL", "HIGH", "MEDIUM", "LOW"]:
+    for risk in ["CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"]:
         if risk in stats:
             print(f"{C[risk]}{risk}: {stats[risk]}{C['RESET']}")
     print("-" * 60)
@@ -1211,14 +1283,39 @@ def print_budget(args, dorks: list[str], github_on: bool) -> None:
 def scan_outcome(state: dict) -> int:
     """The exit contract, in one place so it can be tested without a browser.
 
-    1 findings, 3 when no provider answered a single dork, 0 only when at
-    least one provider answered and nothing was found.
+    130 when the user stopped the scan, 1 findings, 3 when no provider answered
+    a single dork, 0 only when at least one provider answered and nothing was
+    found. INFO records (an archived binary file, listed but not read) are not
+    leaks, so they never turn a clean scan into exit 1.
     """
-    if state["found"]:
+    if state.get("interrupted"):
+        return 130
+    if any(f.get("risk") != "INFO" for f in state.get("found", [])):
         return 1
     if state["dorks_served"] == 0:
         return 3
     return 0
+
+
+def collect_provider_stats(state: dict, layer, pool) -> None:
+    """Harvest what the providers did, whenever the scan stops.
+
+    This used to run only on the happy path, inside the try, so a scan stopped
+    with Ctrl+C wrote a report with no provider table at all - the one thing a
+    partial report most needs to show.
+    """
+    if layer is not None:
+        try:
+            state["providers"] = layer.report()
+            state["queries_sent"] = layer.queries
+            state["browser_rotations"] = layer.rotations
+        except Exception as exc:                              # noqa: BLE001
+            logging.debug("Could not collect provider stats: %s", exc)
+    if pool is not None:
+        try:
+            state["browser"] = pool.summary()
+        except Exception as exc:                              # noqa: BLE001
+            logging.debug("Could not collect the browser summary: %s", exc)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1312,6 +1409,8 @@ def main(argv: list[str] | None = None) -> int:
 
     print_budget(args, dorks, github_on)
 
+    layer = None
+    pool = None
     try:
         with sync_playwright() as playwright:
             pool = BrowserPool(playwright, names=args.browser_list,
@@ -1357,16 +1456,15 @@ def main(argv: list[str] | None = None) -> int:
             if github_on:
                 run_github_engine(target, state, args)
                 save_state(state, args)
-            state["providers"] = layer.report()
-            state["queries_sent"] = layer.queries
-            state["browser_rotations"] = layer.rotations
-            state["browser"] = pool.summary()
+            collect_provider_stats(state, layer, pool)
             pool.close()
     except KeyboardInterrupt:
         # Losing every finding to Ctrl+C is not acceptable: save the state and
-        # fall through to write the report for what was found so far.
+        # fall through to write the report for what was found so far, with the
+        # provider table filled in.
         logging.warning("Scan interrupted by user, writing what was found so far")
         state["interrupted"] = True
+        collect_provider_stats(state, layer, pool)
         save_state(state, args)
     except Exception as exc:                                  # noqa: BLE001
         logging.error("Scan failed: %s", exc)
@@ -1393,8 +1491,18 @@ def main(argv: list[str] | None = None) -> int:
             handle.write(markdown_report(report_data))
 
     code = scan_outcome(state)
-    if code == 1:
-        print(f"{C['CRITICAL']}{C['BOLD']}SCAN COMPLETE: {len(state['found'])} FINDINGS{C['RESET']}")
+    secrets = [f for f in state["found"] if f.get("risk") != "INFO"]
+    notes = [f for f in state["found"] if f.get("risk") == "INFO"]
+    if code == 130:
+        # Not a clean scan and not a failed one: say so before anything else.
+        print(f"{C['HIGH']}{C['BOLD']}SCAN INTERRUPTED: partial results only{C['RESET']}")
+        print(f"{C['INFO']}The scan was stopped before it finished. Findings below are "
+              f"what was read up to that point; the state file lets --resume finish it."
+              f"{C['RESET']}")
+        if state["found"]:
+            summary_report(state["found"])
+    elif code == 1:
+        print(f"{C['CRITICAL']}{C['BOLD']}SCAN COMPLETE: {len(secrets)} FINDINGS{C['RESET']}")
         summary_report(state["found"])
     elif code == 3:
         # Every provider refused or returned junk. Saying "no leaks" here would
@@ -1404,6 +1512,9 @@ def main(argv: list[str] | None = None) -> int:
               f"{C['RESET']}")
     else:
         print(f"{C['LOW']}No public leaks detected for {target}{C['RESET']}")
+        if notes:
+            print(f"{C['INFO']}{len(notes)} archived binary file(s) listed in the report, "
+                  f"not downloaded{C['RESET']}")
     if args.format in ("json", "both"):
         print(f"{C['INFO']}Report saved: {report_path}{C['RESET']}")
     if markdown_path:
